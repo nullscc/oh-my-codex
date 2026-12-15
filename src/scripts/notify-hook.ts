@@ -43,7 +43,7 @@ import {
   isLeaderQuiescent,
   observedNewerLeaderTurn,
 } from './notify-hook/session-idle.js';
-import { readSubagentTrackingStateStrict } from '../subagents/tracker.js';
+import { readSubagentTrackingStateStrict, recordNotifyTurnForSession } from '../subagents/tracker.js';
 import { safeString, asNumber } from './notify-hook/utils.js';
 import {
   getSessionTokenUsage,
@@ -74,7 +74,7 @@ import {
   isDeepInterviewInputLockActive,
   syncSkillStateFromTurn,
 } from './notify-hook/auto-nudge.js';
-import { isManagedOmxSessionAtPromptContext, verifyManagedPaneTargetAtPromptContext } from './notify-hook/managed-tmux.js';
+import { isManagedOmxSessionAtPromptContext, probeActualTmuxInstanceEvidence, tmuxEvidenceBindsCandidate } from './notify-hook/managed-tmux.js';
 import { logNotifyHookEvent } from './notify-hook/log.js';
 import { sendPaneInput } from './notify-hook/team-tmux-guard.js';
 import {
@@ -647,6 +647,7 @@ async function main() {
   const latestUserInput = safeString(inputMessages.length > 0 ? inputMessages[inputMessages.length - 1] : '');
   const isTurnComplete = isTurnCompletePayload(payload);
   const isNotifyFallbackTaskComplete = isNotifyFallbackTaskCompletePayload(payload);
+  const notifySource = safeString(payload.source).trim();
 
   // Team worker detection is authorized only by a syntactically valid internal identity.
   // Public OMX_TEAM_WORKER is a display alias and must never authorize worker or leader writes.
@@ -743,7 +744,7 @@ async function main() {
       nativeLeaderId: leaderWriteDecision.nativeLeaderId,
       threadId: payloadThreadId.trim(),
       turnId: safeString(payload['turn-id'] || payload.turn_id || '').trim(),
-      source: safeString(payload.source).trim(),
+      source: notifySource,
       rolloutCompletion: isNotifyFallbackTaskComplete,
     };
     const tracking = await readSubagentTrackingStateStrict(cwd).catch(() => null);
@@ -752,26 +753,18 @@ async function main() {
     }
   }
 
-  // 0.5. Track leader + native subagent thread activity (lead session only)
-  if (!isTeamWorker && canWriteLeaderScopedState) {
+  // 0.5. Observe trusted turn completion. The tracker owns ordered updates and
+  // must not bootstrap a similarly named child from this payload.
+  if (canWriteLeaderScopedState && isTurnComplete && (!notifySource || isNotifyFallbackTaskComplete)) {
     try {
-      const threadId = safeString(payload['thread-id'] || payload.thread_id || '');
-      const turnId = safeString(payload['turn-id'] || payload.turn_id || '');
-      if (getEffectiveSessionId() && threadId) {
-        const { recordSubagentTurnForSession } = await import('../subagents/tracker.js');
-        await recordSubagentTurnForSession(cwd, {
+      if (getEffectiveSessionId() && payloadThreadId.trim()) {
+        await recordNotifyTurnForSession(cwd, {
           sessionId: getEffectiveSessionId(),
-          threadId,
-          ...(turnId ? { turnId } : {}),
-          timestamp: new Date().toISOString(),
+          threadId: payloadThreadId.trim(),
+          turnId: safeString(payload['turn-id'] || payload.turn_id || '').trim() || undefined,
           mode: safeString(payload.mode || ''),
-          ...(leaderWriteDecision?.nativeLeaderId ? { leaderThreadId: leaderWriteDecision.nativeLeaderId } : {}),
-          ...(isNotifyFallbackTaskComplete
-            ? {
-                completed: true,
-                completionSource: 'notify-fallback-watcher',
-              }
-            : {}),
+          nativeLeaderId: leaderWriteDecision?.nativeLeaderId,
+          rolloutCompletion: isNotifyFallbackTaskComplete,
         });
       }
     } catch {
@@ -1172,8 +1165,11 @@ async function main() {
   }
   if (idleCandidate && !continued && leaderWriteDecision) {
     for (const paneId of unboundTeamInputPanes) {
-      const binding = await verifyManagedPaneTargetAtPromptContext(paneId, cwd, leaderWriteDecision.context).catch(() => null);
-      if (binding?.ok) {
+      // For idle accounting only: the pane can carry the canonical OMX
+      // session ID while a legacy host callback resolves to its native ID.
+      const pane = await probeActualTmuxInstanceEvidence(paneId).catch(() => null);
+      if (pane && (tmuxEvidenceBindsCandidate(pane, idleCandidate.sessionId)
+        || (leaderWriteDecision.nativeLeaderId && tmuxEvidenceBindsCandidate(pane, leaderWriteDecision.nativeLeaderId)))) {
         markContinuation();
         break;
       }

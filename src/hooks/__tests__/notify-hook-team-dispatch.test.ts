@@ -1,7 +1,8 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,6 +84,10 @@ if [[ "$cmd" == "display-message" ]]; then
     echo "session-test"
     exit 0
   fi
+  exit 0
+fi
+if [[ "$cmd" == "show-option" && "$*" == *"@omx_pane_instance_id" ]]; then
+  printf "%s\n" "\${OMX_TEST_IDLE_PANE_INSTANCE:-}"
   exit 0
 fi
 if [[ "$cmd" == "show-option" && "$*" == *"@omx_team_pane_owner_id" ]]; then
@@ -1681,6 +1686,52 @@ exit 0
       await rm(cwd, { recursive: true, force: true });
     }
   });
+  it('attributes actual config-only queue delivery to the canonical pane, not an unrelated pane', async () => {
+    for (const sameOwner of [true, false]) {
+      const cwd = await mkdtemp(join(tmpdir(), 'omx-notify-idle-queued-team-'));
+      const fakeBin = join(cwd, 'fake-bin');
+      const log = join(cwd, 'tmux.log');
+      try {
+        await mkdir(fakeBin);
+        await writeFile(join(fakeBin, 'tmux'), buildFakeTmux(log), { mode: 0o755 });
+        await initTeamState('alpha', 'queued delivery fixture', 'executor', 1, cwd);
+        const cfg = await readTeamConfig('alpha', cwd);
+        assert.ok(cfg);
+        cfg.leader_pane_id = '%99';
+        cfg.leader_pane_pid = 9999;
+        bindCanonicalTeamPaneAuthority(cfg);
+        await saveTeamConfig(cfg, cwd);
+        const message = await sendDirectMessage('alpha', 'worker-1', 'leader-fixed', 'pending Team input', cwd);
+        await enqueueDispatchRequest('alpha', { kind: 'mailbox', to_worker: 'leader-fixed', message_id: message.message_id,
+          trigger_message: 'read mailbox and resume known work' }, cwd);
+        const stateDir = join(cwd, '.omx', 'state');
+        await rm(join(stateDir, 'team', 'alpha', 'manifest.v2.json'), { force: true });
+        await writeFile(join(stateDir, 'session.json'), JSON.stringify({
+          cwd, session_id: 'omx-canonical-leader', native_session_id: 'codex-native-leader', tmux_session_name: 'session-test',
+        }));
+        const hooks = join(cwd, '.omx', 'hooks');
+        const sink = join(cwd, 'idle.out');
+        await mkdir(hooks);
+        await writeFile(join(hooks, 'idle.mjs'), `import { writeFileSync } from 'node:fs';
+export function onHookEvent(e) { if (e.event === 'session-idle') writeFileSync(${JSON.stringify(sink)}, 'idle'); }`);
+        const notifyScript = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+        const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, CODEX_HOME: cwd,
+          OMX_OPENCLAW: '0', OMX_OPENCLAW_COMMAND: '0',
+          OMX_TEST_IDLE_PANE_INSTANCE: sameOwner ? 'omx-canonical-leader' : 'omx-foreign-leader' };
+        delete env.OMX_SESSION_ID;
+        const result = spawnSync(process.execPath, [notifyScript, JSON.stringify({
+          cwd, type: 'agent-turn-complete', 'thread-id': 'codex-native-leader', 'turn-id': 'legacy-turn',
+          'input-messages': [], 'last-assistant-message': 'Stopped after the last step.',
+        })], { cwd, env, encoding: 'utf-8', timeout: 15_000 });
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(await readFile(log, 'utf-8'), /send-keys -t %99 Tab/, 'record real Team transport');
+        assert.equal(existsSync(sink), !sameOwner, sameOwner ? 'own canonically tagged queue must veto idle' : 'foreign queue must not veto idle');
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    }
+  });
+
   it('uses the persisted worker pane as an exact identity without generic resolution', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'omx-hook-team-dispatch-'));
     const fakeBinDir = join(cwd, 'fake-bin');

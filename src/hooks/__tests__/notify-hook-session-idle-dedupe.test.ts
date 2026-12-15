@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isLeaderQuiescent } from '../../scripts/notify-hook/session-idle.js';
 
 const SESSION_ID = 'sess-idle-dedupe';
 
@@ -72,7 +73,197 @@ function runNotifyHook(
   });
 }
 
+async function withIdleFixture(run: (fixture: {
+  cwd: string;
+  stateDir: string;
+  scope: string;
+  nativeThread: string;
+  writePointer: (bindNative: boolean) => Promise<void>;
+  notify: (turnId: string, fields?: Record<string, unknown>) => void;
+  idleCount: () => Promise<number>;
+  turnCount: () => Promise<number>;
+}) => Promise<void>): Promise<void> {
+  const wd = await mkdtemp(join(tmpdir(), 'omx-idle-evidence-repair-'));
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const stateDir = join(wd, '.omx', 'state');
+  const scope = join(stateDir, 'sessions', SESSION_ID);
+  const nativeThread = 'native-idle-leader';
+  const hooksDir = join(wd, '.omx', 'hooks');
+  const idleSink = join(wd, 'idle.json');
+  const turnSink = join(wd, 'turn.json');
+  try {
+    await mkdir(scope, { recursive: true });
+    await mkdir(hooksDir);
+    await writeFile(join(hooksDir, 'idle.mjs'), buildSessionIdlePlugin(idleSink));
+    await writeFile(join(hooksDir, 'turn.mjs'),
+      buildSessionIdlePlugin(turnSink).replace("event.event !== 'session-idle'", "event.event !== 'turn-complete'"));
+    await run({
+      cwd: wd, stateDir, scope, nativeThread,
+      writePointer: (bindNative) => writeFile(join(stateDir, 'session.json'), JSON.stringify({
+        cwd: wd, session_id: SESSION_ID, ...(bindNative ? { native_session_id: nativeThread } : {}),
+      })),
+      notify: (turnId, fields) => {
+        const result = runNotifyHook(repoRoot, wd, `Distinct completed turn: ${turnId}`, turnId, {
+          CODEX_HOME: wd, OMX_OPENCLAW: '0', OMX_OPENCLAW_COMMAND: '0',
+        }, null, { thread_id: nativeThread, ...fields });
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+      },
+      idleCount: async () => existsSync(idleSink) ? (await readJson<{ count: number }>(idleSink)).count : 0,
+      turnCount: async () => existsSync(turnSink) ? (await readJson<{ count: number }>(turnSink)).count : 0,
+    });
+  } finally {
+    await rm(wd, { recursive: true, force: true });
+  }
+}
+
 describe('notify-hook session-idle dedupe', () => {
+  it('keeps the newest ordered turn through C → stale A → stale B without losing turn bookkeeping', async () => {
+    await withIdleFixture(async ({ writePointer, notify, stateDir, nativeThread, idleCount, turnCount }) => {
+      await writePointer(true);
+      const ordered = (day: string) => `018f5000-000${day}-7000-8000-000000000000`;
+      for (const turn of ['3', '1', '2']) notify(ordered(turn));
+      assert.equal(await idleCount(), 1);
+      assert.equal(await turnCount(), 3);
+      const tracking = await readJson<{ sessions: Record<string, { threads: Record<string, { last_turn_id: string }> }> }>(join(stateDir, 'subagent-tracking.json'));
+      assert.equal(tracking.sessions[SESSION_ID].threads[nativeThread].last_turn_id, ordered('3'));
+      notify(ordered('4'));
+      assert.equal(await idleCount(), 2);
+    });
+  });
+
+  it('does not let a pre-bind watcher or legacy descriptive alias displace the verified native leader', async () => {
+    await withIdleFixture(async ({ writePointer, notify, stateDir, nativeThread, idleCount, turnCount }) => {
+      await writePointer(false);
+      const path = join(stateDir, 'subagent-tracking.json');
+      const stamp = new Date().toISOString();
+      const descriptive = (thread_id: string, kind: 'leader' | 'subagent') => ({
+        thread_id, kind, first_seen_at: stamp, last_seen_at: stamp, turn_count: 1,
+      });
+      notify('first-child', { thread_id: 'unbound-child', source: 'notify-fallback-watcher',
+        input_messages: ['[notify-fallback] synthesized from rollout task_complete'] });
+      const prebind = existsSync(path) ? await readJson<{ sessions: Record<string, { leader_thread_id?: string }> }>(path) : null;
+      assert.equal(prebind?.sessions[SESSION_ID]?.leader_thread_id, undefined);
+      assert.equal(await idleCount(), 0);
+      await writeFile(path, JSON.stringify({ schemaVersion: 1, sessions: { [SESSION_ID]: {
+        session_id: SESSION_ID, updated_at: stamp, leader_thread_id: 'unbound-child',
+        threads: {
+          'unbound-child': descriptive('unbound-child', 'leader'),
+          [nativeThread]: descriptive(nativeThread, 'subagent'),
+        },
+      } } }));
+      await writePointer(true);
+      notify('real-leader');
+      assert.equal(await idleCount(), 1);
+      assert.equal(await turnCount(), 2);
+      await writeFile(path, JSON.stringify({ schemaVersion: 1, sessions: { [SESSION_ID]: {
+        session_id: SESSION_ID, updated_at: stamp, leader_thread_id: 'unbound-child',
+        threads: {
+          'unbound-child': descriptive('unbound-child', 'leader'),
+          [nativeThread]: { ...descriptive(nativeThread, 'leader'), provenance_kind: 'native_subagent', native_started_at: stamp },
+        },
+      } } }));
+      notify('native-binding-conflict');
+      assert.equal(await idleCount(), 1, 'a genuine native child survives a conflicting leader observation');
+    });
+  });
+
+  it('vetoes only idle for malformed questions, unknown statuses and contradictory workflow values', async () => {
+    await withIdleFixture(async ({ writePointer, notify, scope, idleCount, turnCount }) => {
+      await writePointer(true);
+      const questions = join(scope, 'questions');
+      await mkdir(questions);
+      const question = join(questions, 'question-corrupt.json');
+      await writeFile(question, '{broken JSON');
+      notify('corrupt');
+      await writeFile(question, JSON.stringify({ kind: 'omx.question/v1', question_id: 'question-corrupt',
+        session_id: SESSION_ID, question: 'ambiguous terminal status', created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(), status: 'unknown' }));
+      notify('unknown');
+      await rm(question);
+      await writeFile(join(scope, 'autopilot-state.json'), JSON.stringify({
+        mode: 'autopilot', active: false, run_outcome: 'continue', session_id: SESSION_ID,
+      }));
+      notify('contradictory');
+      assert.equal(await idleCount(), 0);
+      assert.equal(await turnCount(), 3);
+      await rm(join(scope, 'autopilot-state.json'));
+      notify('valid');
+      assert.equal(await idleCount(), 1);
+    });
+  });
+
+  it('does not reopen a native-closed child or create a foreign child from a bare completion', async () => {
+    await withIdleFixture(async ({ writePointer, notify, stateDir, nativeThread, idleCount, turnCount }) => {
+      await writePointer(true);
+      const path = join(stateDir, 'subagent-tracking.json');
+      const stamp = new Date().toISOString();
+      const child = 'known-native-child';
+      const base = { thread_id: child, first_seen_at: stamp, last_seen_at: stamp, kind: 'subagent', turn_count: 1,
+        provenance_kind: 'native_subagent' };
+      const seed = (active: boolean) => writeFile(path, JSON.stringify({ schemaVersion: 1, sessions: { [SESSION_ID]: {
+        session_id: SESSION_ID, updated_at: stamp, leader_thread_id: nativeThread, threads: { [child]: {
+          ...base, ...(active ? { status: 'available', last_turn_id: 'later-child-turn' }
+            : { completed_at: stamp, status: 'closed', completion_source: 'native_stop_event', last_completed_turn_id: 'same-child-turn', last_turn_id: 'same-child-turn' }),
+        } },
+      } } }));
+      await seed(false);
+      notify('same-child-turn', { thread_id: child });
+      notify('foreign-turn', { thread_id: 'unrecognized-side-thread' });
+      notify('leader-final');
+      assert.equal(await idleCount(), 1);
+      assert.equal(await turnCount(), 3);
+      const tracking = await readJson<{ sessions: Record<string, { threads: Record<string, { status?: string }> }> }>(path);
+      assert.equal(tracking.sessions[SESSION_ID].threads[child].status, 'closed');
+      assert.equal(tracking.sessions[SESSION_ID].threads['unrecognized-side-thread'], undefined);
+      await seed(true);
+      notify('leader-while-child-active');
+      assert.equal(await idleCount(), 1, 'verified active child still vetoes idle');
+    });
+  });
+
+  it('checks foreign Team ownership without recovering its membership journal or mutating metadata', async () => {
+    await withIdleFixture(async ({ cwd, stateDir, nativeThread }) => {
+      const teamDir = join(stateDir, 'team', 'foreign-notification');
+      const tasks = join(teamDir, 'tasks');
+      await mkdir(tasks, { recursive: true });
+      const config = join(teamDir, 'config.json');
+      const manifest = join(teamDir, 'manifest.v2.json');
+      const phase = join(teamDir, 'phase.json');
+      const journal = join(teamDir, '.membership-task-transaction.json');
+      const stamp = new Date().toISOString();
+      const fixtures = {
+        [config]: '{"current":"foreign config bytes"}',
+        [manifest]: JSON.stringify({
+          schema_version: 2, name: 'foreign-notification', task: 'fixture',
+          leader: { session_id: 'foreign-session' }, tmux_session: 'foreign',
+          policy: {}, permissions_snapshot: {}, worker_count: 0, workers: [], next_task_id: 1,
+          leader_pane_id: null, hud_pane_id: null, resize_hook_name: null, resize_hook_target: null, created_at: stamp,
+        }),
+        [phase]: JSON.stringify({ current_phase: 'team-exec', updated_at: stamp }),
+        [journal]: JSON.stringify({ schemaVersion: 1, phase: 'prepared', files: [
+          { path: config, oldBytes: '{"old":"foreign config bytes"}', newBytes: '{"new":"foreign config bytes"}' },
+        ] }),
+      };
+      for (const [path, bytes] of Object.entries(fixtures)) await writeFile(path, bytes);
+      const files = [teamDir, ...Object.keys(fixtures)];
+      const metadata = async () => Promise.all(files.map(async (path) => {
+        const { ino, mode, size, mtimeMs, ctimeMs } = await stat(path);
+        return { ino, mode, size, mtimeMs, ctimeMs };
+      }));
+      const metadataBefore = await metadata();
+      const entriesBefore = await readdir(teamDir);
+      assert.equal(await isLeaderQuiescent({
+        cwd, stateDir,
+        scope: { targetSessionId: SESSION_ID, ownerCodexSessionId: nativeThread, allowedStorageSessionIds: [SESSION_ID] },
+        candidate: { sessionId: SESSION_ID, nativeLeaderId: nativeThread, threadId: nativeThread, turnId: 'actual-turn',
+          source: '', rolloutCompletion: false },
+      }), true);
+      for (const [path, bytes] of Object.entries(fixtures)) assert.equal(await readFile(path, 'utf-8'), bytes);
+      assert.deepEqual(await metadata(), metadataBefore);
+      assert.deepEqual(await readdir(teamDir), entriesBefore);
+    });
+  });
+
   it('keeps both idle channels quiet while a matching leader workflow can continue', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-notify-idle-continuation-'));
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
