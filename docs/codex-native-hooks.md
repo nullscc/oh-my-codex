@@ -126,7 +126,7 @@ configuration. Re-running it is safe.
 | `deep-interview` skill-state continuation | `Stop` | `stop` | native-partial | Native adapter can block on active `skill-active-state.json` for `deep-interview`, unless active subagents are already the real in-flight owners |
 | auto-nudge continuation | `Stop` | `stop` | native-partial | Native adapter continues turns that end in a permission/stall prompt, can re-fire for later fresh replies, and suppresses auto-nudge while interview / deep-interview state is active; explicit terminal lifecycle metadata should be authoritative when present, legacy `blocked_on_user` remains a suppress-continuation compatibility signal, and `cancelled` stays internal legacy-only for user-facing lifecycle summaries |
 | team worker Stop nudge | `Stop` | `stop` | native-partial | Team worker leader nudges are lifecycle-driven: a resolved allowed native worker Stop may notify the leader through guarded delivery after the non-terminal task guard passes. Deprecated worker stall/progress environment knobs such as `OMX_TEAM_PROGRESS_STALL_MS` and `OMX_TEAM_WORKER_TURN_STALL_MS` are compatibility/test-only surfaces and must not be documented as active team-nudge tuning knobs. |
-| `ask-user-question` | none | runtime-only | runtime-fallback | No distinct Codex native hook today |
+| `ask-user-question` | none | runtime-only | runtime-fallback | OMX notifies after a Deep Interview question is displayed and awaiting an answer; there is no distinct Codex native hook |
 | `PostToolUseFailure` | none | runtime-only | runtime-fallback | Fold into runtime/fallback handling until native support exists |
 | non-Bash tool interception | `PreToolUse` / `PostToolUse` when provided by Codex | native hook | native-partial | OMX stays no-op for unrelated non-Bash tools, but native subagent capacity failures and close-agent cleanup requests are handled when Codex provides those tool events |
 | code simplifier stop follow-up | none | runtime-only | runtime-fallback | Cleanup follow-up stays on runtime/fallback surfaces, not native Stop |
@@ -134,7 +134,12 @@ configuration. Re-running it is safe.
 | Native child completion | `SubagentStop` | `subagent-stop` | native | Records descriptive child completion under the matching session, including known nested children in plugin mode. Uses `agent_id` for the child, accepts nullable transcript/message fields, and deduplicates the same child turn against legacy `Stop`. Lifecycle hook dispatch honors `notifications.includeChildAgents` and `agent`/`verbose` verbosity; replay flags are ignored and dispatch dedupe is scoped per child/turn within the existing five-second window, with expired child keys pruned on subsequent writes. Tracker write failures are logged and return a no-op without dispatching hooks or rewriting malformed authority state. Never runs leader Stop gates or grants reopen authority. Unbound or malformed identities are ignored. |
 | `session-end` | none | `session-end` | runtime-fallback | Still emitted from runtime/notify path, not native Codex hooks |
 | wiki session capture | none | `session-end` | runtime-fallback | Wiki session-log capture runs from the existing runtime session-end cleanup path, not from a native Codex hook |
-| `session-idle` | none | `session-idle` | runtime-fallback | Still emitted from runtime/notify path, not native Codex hooks |
+| `session-idle` | none | `session-idle` | runtime-fallback | Emitted for a leader completion with no known outstanding or queued work, not for a provisional Stop, child completion, or synthetic stall |
+
+`turn-complete` continues to record individual turns. Only the late runtime idle
+decision is withheld when OMX has observable follow-up work or sees a failed or
+superseded rollout completion. This does not predict a future prompt or a host-only
+queue, and suppression does not schedule another notification on a timer.
 
 Root `SessionStart` binds the native session identity. Codex releases can send
 either the root session ID or the child thread ID in `SubagentStart.session_id`.

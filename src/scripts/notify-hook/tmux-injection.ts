@@ -416,12 +416,13 @@ export async function resolvePaneTarget(target: any, expectedCwd: any, modePane:
   }
 }
 
-export async function handleTmuxInjection({ payload, cwd, stateDir, logsDir, context = null }: {
+export async function handleTmuxInjection({ payload, cwd, stateDir, logsDir, context = null, onContinuation }: {
   payload: any;
   cwd: string;
   stateDir: string;
   logsDir: string;
   context?: ResolvedPromptTurnContext | null;
+  onContinuation?: () => void;
 }): Promise<void> {
   const omxDir = join(cwd, '.omx');
   const configPath = join(omxDir, 'tmux-hook.json');
@@ -759,6 +760,7 @@ export async function handleTmuxInjection({ payload, cwd, stateDir, logsDir, con
       expectedPanePid: readinessPanePid,
       submitKeyPresses: argv.submitArgv.length,
       submitDelayMs: 25,
+      onSubmit: onContinuation,
     });
     if (!sendResult.ok) {
       throw new Error(sendResult.error || sendResult.reason);

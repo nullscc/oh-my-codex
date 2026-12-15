@@ -45,16 +45,18 @@ function runNotifyHook(
   lastAssistantMessage: string,
   turnId: string,
   envOverrides: Record<string, string> = {},
-  payloadSessionId: string = SESSION_ID,
+  payloadSessionId: string|null = SESSION_ID,
+  fields: Record<string, unknown> = {},
 ) {
   const payload = {
     cwd,
     type: 'agent-turn-complete',
     thread_id: 'thread-session-idle',
     turn_id: turnId,
-    session_id: payloadSessionId,
+    ...(payloadSessionId === null ? {} : { session_id: payloadSessionId }),
     input_messages: [],
     last_assistant_message: lastAssistantMessage,
+    ...fields,
   };
 
   return spawnSync(process.execPath, ['dist/scripts/notify-hook.js', JSON.stringify(payload)], {
@@ -71,6 +73,74 @@ function runNotifyHook(
 }
 
 describe('notify-hook session-idle dedupe', () => {
+  it('keeps both idle channels quiet while a matching leader workflow can continue', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-notify-idle-continuation-'));
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+    try {
+      const stateDir = join(wd, '.omx', 'state');
+      const scope = join(stateDir, 'sessions', SESSION_ID);
+      const threadId = 'thread-session-idle';
+      const hooksDir = join(wd, '.omx', 'hooks');
+      const pluginSink = join(wd, 'hook.json');
+      const turnSink = join(wd, 'turn-complete.json');
+      const providerSink = join(wd, 'provider.txt');
+      await mkdir(scope, { recursive: true });
+      await mkdir(hooksDir);
+      await writeFile(join(stateDir, 'session.json'), JSON.stringify({ session_id: SESSION_ID, native_session_id: threadId, cwd: wd }));
+      await writeFile(join(hooksDir, 'idle-counter.mjs'), buildSessionIdlePlugin(pluginSink));
+      await writeFile(join(hooksDir, 'turn-counter.mjs'),
+        buildSessionIdlePlugin(turnSink).replace("event.event !== 'session-idle'", "event.event !== 'turn-complete'"));
+      await writeFile(join(wd, '.omx-config.json'), JSON.stringify({
+        notifications: {
+          enabled: true, verbosity: 'agent', custom_cli_command: {
+            enabled: true, events: ['session-idle'], instruction: '{{event}}',
+            command: `:; printf %s {{instruction}} >> '${providerSink}'`,
+          },
+        },
+      }));
+      const env = { CODEX_HOME: wd, OMX_OPENCLAW: '1', OMX_OPENCLAW_COMMAND: '1' };
+      const modeFile = join(scope, 'autopilot-state.json');
+      const writeMode = (fields: object) => writeFile(modeFile, JSON.stringify({
+        mode: 'autopilot', session_id: SESSION_ID, owner_codex_session_id: threadId, ...fields,
+      }));
+      const run = (turnId: string, fields: object = {}) => {
+        const result = runNotifyHook(repoRoot, wd, 'The current step finished.', turnId, env, null, {
+          'thread-id': threadId, 'turn-id': turnId, ...fields,
+        });
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+      };
+
+      await writeMode({ active: true, current_phase: 'ultragoal', run_outcome: 'continue' });
+      run('workflow-turn');
+      assert.equal(existsSync(pluginSink), false, 'extensions must not observe a false idle');
+      assert.equal(existsSync(providerSink), false, 'notification provider must not observe a false idle');
+      assert.equal(existsSync(join(scope, 'session-idle-hook-state.json')), false);
+      assert.equal((await readJson<{ count: number }>(turnSink)).count, 1);
+
+      await writeMode({ active: true, current_phase: 'waiting-for-user', run_outcome: 'blocked_on_user' });
+      const queue = join(scope, 'exec-followups.json');
+      await writeFile(queue, '{corrupt');
+      run('unknown-queue-turn');
+      assert.equal(await readFile(queue, 'utf-8'), '{corrupt', 'an idle probe must not repair the queue');
+      const record = { session_id: SESSION_ID };
+      await writeFile(queue, JSON.stringify({ session_id: SESSION_ID, records: [record] }));
+      run('queued-exec-turn');
+      await writeFile(queue, JSON.stringify({ session_id: SESSION_ID, records: [{ ...record, delivered_at: new Date().toISOString() }] }));
+      run('child-turn', {
+        'thread-id': 'native-child', source: 'notify-fallback-watcher',
+        'input-messages': ['[notify-fallback] synthesized from rollout task_complete'],
+      });
+      run('watcher-stall', { source: 'notify-fallback-watcher-stall' });
+      assert.equal(existsSync(pluginSink), false);
+      assert.equal(existsSync(providerSink), false);
+      run('blocked-turn');
+      assert.equal((await readJson<{ count: number }>(pluginSink)).count, 1);
+      assert.equal(await readFile(providerSink, 'utf-8'), 'session-idle');
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
   it('suppresses repeated unchanged post_turn_idle_notification hook events once the first hook dispatch succeeds', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-notify-idle-dedupe-'));
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -142,6 +212,11 @@ describe('notify-hook session-idle dedupe', () => {
       const forkSessionId = 'sess-fork';
 
       await mkdir(join(stateDir, 'sessions', forkSessionId), { recursive: true });
+      const canonicalScope = join(stateDir, 'sessions', canonicalSessionId);
+      await mkdir(canonicalScope);
+      await writeFile(join(canonicalScope, 'autopilot-state.json'), JSON.stringify({
+        active: true, current_phase: 'ultragoal', session_id: canonicalSessionId, run_outcome: 'continue',
+      }));
       await mkdir(hooksDir, { recursive: true });
       await writeFile(join(stateDir, 'session.json'), JSON.stringify({ session_id: canonicalSessionId, cwd: wd }, null, 2));
       await writeFile(join(hooksDir, 'session-idle-counter.mjs'), buildSessionIdlePlugin(pluginStatePath), 'utf-8');

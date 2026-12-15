@@ -634,7 +634,7 @@ export async function resolveNudgePaneTarget(stateDir: any, cwd = '', payload: a
     : await resolveManagedSessionPane(cwd, payload);
 }
 
-export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context = null, syncResult = null }: { cwd: string; stateDir: string; logsDir: string; payload: any; context?: ResolvedPromptTurnContext | null; syncResult?: any }) {
+export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context = null, syncResult = null, onContinuation }: { cwd: string; stateDir: string; logsDir: string; payload: any; context?: ResolvedPromptTurnContext | null; syncResult?: any; onContinuation?: () => void }) {
   const config = await loadAutoNudgeConfig();
   const effectiveResponse = resolveEffectiveAutoNudgeResponse(config.response);
   if (!config.enabled) return;
@@ -746,6 +746,7 @@ export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context 
 
     const isFallbackWatcherSource = sourceName === 'notify-fallback-watcher-stall';
     if (!isFallbackWatcherSource && config.stallMs > 0) {
+      onContinuation?.();
       nudgeState.pendingSignature = signature;
       nudgeState.pendingSince = new Date().toISOString();
       await mkdir(dirname(nudgeStatePath), { recursive: true }).catch(() => {});
@@ -819,6 +820,7 @@ export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context 
         prompt: `${effectiveResponse} ${DEFAULT_MARKER}`,
         submitKeyPresses: 2,
         submitDelayMs: 100,
+        onSubmit: onContinuation,
       });
       if (!sendResult.ok) {
         throw new Error(sendResult.error || sendResult.reason);

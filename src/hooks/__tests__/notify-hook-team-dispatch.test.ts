@@ -1662,8 +1662,13 @@ exit 0
 
       const modulePath = new URL('../../../dist/scripts/notify-hook/team-dispatch.js', import.meta.url).pathname;
       const mod = await import(pathToFileURL(modulePath).href);
-      const result = await mod.drainPendingTeamDispatch({ cwd, maxPerTick: 5 });
+      await rm(join(cwd, '.omx', 'state', 'team', 'alpha', 'manifest.v2.json'), { force: true });
+      const leaderInput: Array<[string, string]> = [];
+      const result = await mod.drainPendingTeamDispatch({
+        cwd, maxPerTick: 5, onLeaderInput: (owner: string, pane: string) => leaderInput.push([owner, pane]),
+      });
       assert.equal(result.processed, 1);
+      assert.deepEqual(leaderInput, [['', '%99']]);
 
       const tmuxLog = await readFile(tmuxLogPath, 'utf8');
       assertFreshExactProofBeforePaneEffects(tmuxLog, '%99');
@@ -1704,8 +1709,12 @@ exit 0
 
       const modulePath = new URL('../../../dist/scripts/notify-hook/team-dispatch.js', import.meta.url).pathname;
       const mod = await import(pathToFileURL(modulePath).href);
-      const result = await mod.drainPendingTeamDispatch({ cwd, maxPerTick: 5 });
+      const leaderInput: Array<[string, string]> = [];
+      const result = await mod.drainPendingTeamDispatch({
+        cwd, maxPerTick: 5, onLeaderInput: (owner: string, pane: string) => leaderInput.push([owner, pane]),
+      });
       assert.equal(result.processed, 1);
+      assert.deepEqual(leaderInput, []);
 
       const tmuxLog = await readFile(tmuxLogPath, 'utf8');
       assertFreshExactProofBeforePaneEffects(tmuxLog, '%99');

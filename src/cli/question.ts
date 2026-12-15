@@ -31,6 +31,21 @@ import { normalizeQuestionInput } from '../question/types.js';
 import { runQuestionUi } from '../question/ui.js';
 
 const DEFAULT_QUESTION_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
+const QUESTION_NOTIFICATION_EXIT_GRACE_MS = 750;
+
+async function settleQuestionNotification(notification: Promise<unknown>): Promise<void> {
+  // The CLI exits explicitly. Give a quick answer's in-flight notification a
+  // chance to leave, without waiting for the full provider timeout.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      notification,
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, QUESTION_NOTIFICATION_EXIT_GRACE_MS); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function parseQuestionWaitTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = String(env.OMX_QUESTION_WAIT_TIMEOUT_MS ?? '').trim();
@@ -368,13 +383,27 @@ export async function questionCommand(args: string[]): Promise<void> {
 
   let finalRecord;
   let waitingForAnswer = false;
+  let notification: Promise<unknown> | undefined;
+  const printTerminalResult = async (payload: unknown): Promise<void> => {
+    printJson(payload, parsed.json);
+    if (notification) await settleQuestionNotification(notification);
+  };
   try {
     const renderer = await launchQuestionRenderer({
       cwd,
       recordPath,
       sessionId: policy.sessionId,
     });
-    await markQuestionPrompting(recordPath, renderer);
+    const promptingRecord = await markQuestionPrompting(recordPath, renderer);
+    if (promptingRecord.status === 'prompting' && isDeepInterviewQuestionSource(promptingRecord.source)) {
+      notification = import('../notifications/index.js')
+        .then(({ notifyLifecycle }) => notifyLifecycle('ask-user-question', {
+          sessionId: promptingRecord.session_id ?? promptingRecord.question_id,
+          projectPath: cwd,
+          question: promptingRecord.question,
+        }, undefined, { persistScopedReceipts: Boolean(promptingRecord.session_id) }))
+        .catch(() => { /* Notifications must not interfere with answering. */ });
+    }
     if (renderer.renderer === 'inline-tty') {
       await runQuestionUi(
         recordPath,
@@ -422,7 +451,7 @@ export async function questionCommand(args: string[]): Promise<void> {
         directDeepInterviewObligation,
         { status: 'cleared' },
       );
-      printJson({
+      await printTerminalResult({
         ok: false,
         question_id: record.question_id,
         session_id: record.session_id,
@@ -430,7 +459,7 @@ export async function questionCommand(args: string[]): Promise<void> {
           code,
           message,
         },
-      }, parsed.json);
+      });
       process.exitCode = 1;
       return;
     }
@@ -449,14 +478,14 @@ export async function questionCommand(args: string[]): Promise<void> {
       directDeepInterviewObligation,
       { status: 'cleared' },
     );
-    printJson({
+    await printTerminalResult({
       ok: false,
       question_id: finalRecord.question_id,
       error: finalRecord.error ?? {
         code: 'question_not_answered',
         message: `Question ended with status ${finalRecord.status}.`,
       },
-    }, parsed.json);
+    });
     process.exitCode = 1;
     return;
   }
@@ -473,7 +502,7 @@ export async function questionCommand(args: string[]): Promise<void> {
   );
 
   const isSingleQuestion = (finalRecord.questions?.length ?? 0) === 1;
-  printJson({
+  await printTerminalResult({
     ok: true,
     question_id: finalRecord.question_id,
     session_id: finalRecord.session_id,
@@ -496,5 +525,5 @@ export async function questionCommand(args: string[]): Promise<void> {
       },
       answer: finalRecord.answer,
     } : {}),
-  }, parsed.json);
+  });
 }

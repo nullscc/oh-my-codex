@@ -1810,7 +1810,7 @@ function turnKey(threadId: string, turnId: string): string {
   return `${threadId || 'no-thread'}|${turnId || 'no-turn'}`;
 }
 
-async function buildNotifyPayload(threadId: string, turnId: string, lastMessage: string): Promise<Record<string, unknown>> {
+async function buildNotifyPayload(threadId: string, turnId: string, lastMessage: string, idleVeto: boolean): Promise<Record<string, unknown>> {
   const session = await readSessionState(cwd).catch(() => null);
   const payloadSessionId = normalizeValidSessionId(session?.session_id) || threadId;
   return {
@@ -1822,6 +1822,7 @@ async function buildNotifyPayload(threadId: string, turnId: string, lastMessage:
     'input-messages': ['[notify-fallback] synthesized from rollout task_complete'],
     'last-assistant-message': lastMessage || '',
     source: 'notify-fallback-watcher',
+    ...(idleVeto ? { omx_idle_veto: true } : {}),
   };
 }
 
@@ -1870,17 +1871,30 @@ async function invokeNotifyHook(payload: Record<string, unknown>): Promise<{ spa
   });
 }
 
-async function processLine(meta: WatcherFileMeta, line: string, filePath: string): Promise<void> {
-  let parsed: Record<string, unknown>;
+function parseRolloutEvent(line: string): Record<string, unknown> | null {
   try {
-    parsed = JSON.parse(line) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(line);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const event = parsed as Record<string, unknown>;
+    if (event.type !== 'event_msg') return null;
+    const payload = event.payload as Record<string, unknown> | null | undefined;
+    return payload?.type === 'task_started' || payload?.type === 'task_complete' ? event : null;
   } catch {
-    return;
+    return null;
   }
+}
 
-  if (!parsed || parsed.type !== 'event_msg' || !parsed.payload) return;
-  if ((parsed.payload as Record<string, unknown>).type !== 'task_complete') return;
-  const turnId = safeString((parsed.payload as Record<string, unknown>).turn_id);
+async function processLine(
+  meta: WatcherFileMeta,
+  parsed: Record<string, unknown> | null,
+  filePath: string,
+  laterStartedTurn?: string,
+): Promise<void> {
+  if (parsed?.type !== 'event_msg' || !parsed.payload) return;
+  const event = parsed.payload as Record<string, unknown>;
+  if (event.type !== 'task_complete') return;
+  const turnId = safeString(event.turn_id);
+  const idleVeto = event.error != null || Boolean(laterStartedTurn && laterStartedTurn !== turnId);
   const evtTs = Date.parse(safeString(parsed.timestamp));
   const key = turnKey(meta.threadId, turnId);
   if (!turnId || !Number.isFinite(evtTs) || evtTs > Date.now() + 5 * 60 * 1000 || evtTs < startedAt - 3000) {
@@ -1891,7 +1905,8 @@ async function processLine(meta: WatcherFileMeta, line: string, filePath: string
   const payload = await buildNotifyPayload(
     meta.threadId,
     turnId,
-    safeString((parsed.payload as Record<string, unknown>).last_agent_message),
+    safeString(event.last_agent_message),
+    idleVeto,
   );
   let spawnResult: Awaited<ReturnType<typeof invokeNotifyHook>> | undefined;
   const deliveryPromise = deliverNotifyFallback({
@@ -1914,7 +1929,7 @@ async function processLine(meta: WatcherFileMeta, line: string, filePath: string
   });
   if (result.kind === 'retry_eligible' && !stopping && Date.now() + 250 < authorityDeadlineAtMs) {
     await sleep(250);
-    await processLine(meta, line, filePath);
+    await processLine(meta, parsed, filePath, laterStartedTurn);
     return;
   }
   seenTurnKeys.add(key);
@@ -2043,11 +2058,25 @@ async function pollFiles(): Promise<number> {
     const delta = meta.decoder.write(bytes);
     if (!delta) continue;
     const buffered = splitBufferedLines(meta.partial, delta);
-    const lines = buffered.lines;
     meta.partial = buffered.partial;
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      await processLine(meta, line, path);
+    const lines = buffered.lines.filter((line) => line.trim()).map((line) => ({
+      parsed: parseRolloutEvent(line),
+      laterStartedTurn: undefined as string | undefined,
+    }));
+    let laterStartedTurn: string | undefined;
+    // Preserve order for bookkeeping, but a start already present in this
+    // decoded batch means the previous completion no longer proves idle.
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i];
+      line.laterStartedTurn = laterStartedTurn;
+      if (line.parsed?.type !== 'event_msg') continue;
+      const event = line.parsed.payload as Record<string, unknown> | undefined;
+      if (event?.type === 'task_started') {
+        laterStartedTurn = safeString(event.turn_id) || laterStartedTurn;
+      }
+    }
+    for (const { parsed, laterStartedTurn } of lines) {
+      await processLine(meta, parsed, path, laterStartedTurn);
       processedCount += 1;
     }
   }

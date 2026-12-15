@@ -38,6 +38,12 @@ import {
 } from '../hooks/prompt-session-provenance.js';
 import { readTeamModeConfig } from '../config/team-mode.js';
 
+import {
+  isLeaderIdleCandidate,
+  isLeaderQuiescent,
+  observedNewerLeaderTurn,
+} from './notify-hook/session-idle.js';
+import { readSubagentTrackingStateStrict } from '../subagents/tracker.js';
 import { safeString, asNumber } from './notify-hook/utils.js';
 import {
   getSessionTokenUsage,
@@ -68,7 +74,7 @@ import {
   isDeepInterviewInputLockActive,
   syncSkillStateFromTurn,
 } from './notify-hook/auto-nudge.js';
-import { isManagedOmxSessionAtPromptContext } from './notify-hook/managed-tmux.js';
+import { isManagedOmxSessionAtPromptContext, verifyManagedPaneTargetAtPromptContext } from './notify-hook/managed-tmux.js';
 import { logNotifyHookEvent } from './notify-hook/log.js';
 import { sendPaneInput } from './notify-hook/team-tmux-guard.js';
 import {
@@ -481,6 +487,7 @@ interface LeaderNotifyWriteDecision {
   readonly context: ResolvedPromptTurnContext;
   readonly pointerContext: SessionPointerContext;
   readonly scope?: NotifyStateScope;
+  readonly nativeLeaderId?: string;
 }
 
 async function preflightLeaderNotifyTarget(
@@ -541,6 +548,10 @@ async function resolveLeaderNotifyWriteDecision(
   return {
     context: preflightedContext,
     pointerContext,
+    nativeLeaderId: selectedPointer.status === 'usable'
+      && selectedPointer.state?.session_id === preflightedContext.authorization.targetSessionId
+      ? normalizeSessionId(selectedPointer.state?.native_session_id)
+      : undefined,
     scope: {
       targetSessionId: preflightedContext.authorization.targetSessionId,
       ownerCodexSessionId: preflightedContext.authorization.ownerCodexSessionId,
@@ -722,6 +733,25 @@ async function main() {
     }
   }
 
+  // Classify before this completion can supply the tracker's first leader observation.
+  const idleType = safeString(payload.type).trim().toLowerCase();
+  let idleCandidate;
+  if (leaderWriteDecision?.scope && payload.omx_idle_veto !== true
+    && (idleType === 'agent-turn-complete' || idleType === 'turn-complete')) {
+    const candidate = {
+      sessionId: getEffectiveSessionId(),
+      nativeLeaderId: leaderWriteDecision.nativeLeaderId,
+      threadId: payloadThreadId.trim(),
+      turnId: safeString(payload['turn-id'] || payload.turn_id || '').trim(),
+      source: safeString(payload.source).trim(),
+      rolloutCompletion: isNotifyFallbackTaskComplete,
+    };
+    const tracking = await readSubagentTrackingStateStrict(cwd).catch(() => null);
+    if (tracking?.ok && isLeaderIdleCandidate(candidate, tracking.state) && !observedNewerLeaderTurn(candidate, tracking.state)) {
+      idleCandidate = candidate;
+    }
+  }
+
   // 0.5. Track leader + native subagent thread activity (lead session only)
   if (!isTeamWorker && canWriteLeaderScopedState) {
     try {
@@ -735,6 +765,7 @@ async function main() {
           ...(turnId ? { turnId } : {}),
           timestamp: new Date().toISOString(),
           mode: safeString(payload.mode || ''),
+          ...(leaderWriteDecision?.nativeLeaderId ? { leaderThreadId: leaderWriteDecision.nativeLeaderId } : {}),
           ...(isNotifyFallbackTaskComplete
             ? {
                 completed: true,
@@ -1004,11 +1035,24 @@ async function main() {
     }
   }
 
+  let continued = false;
+  const markContinuation = () => { continued = true; };
+  const unboundTeamInputPanes = new Set<string>();
+  const markOwnedTeamInput = (ownerSessionId: string, paneId: string) => {
+    if (ownerSessionId && (ownerSessionId === getEffectiveSessionId() || ownerSessionId === leaderWriteDecision?.nativeLeaderId)) {
+      markContinuation();
+    } else if (!ownerSessionId && paneId) {
+      // Legacy config-only Teams have no session ID; require the same managed
+      // leader pane, rather than attributing another Team's activity to us.
+      unboundTeamInputPanes.add(paneId);
+    }
+  };
+
   // 5. Optional tmux prompt injection workaround (non-fatal, opt-in)
   // Skip for team workers - only the lead should inject prompts
   if (!isTeamWorker && canWriteLeaderScopedState) {
     try {
-      await handleTmuxInjection({ payload, cwd, stateDir, logsDir, context: leaderWriteDecision!.context });
+      await handleTmuxInjection({ payload, cwd, stateDir, logsDir, context: leaderWriteDecision!.context, onContinuation: markContinuation });
     } catch {
       // Non-critical
     }
@@ -1017,7 +1061,7 @@ async function main() {
   // 5.5. Opportunistic team dispatch drain (leader session only).
   if (!isTeamWorker && canWriteLeaderScopedState) {
     try {
-      await drainPendingTeamDispatch({ cwd, stateDir, logsDir, maxPerTick: 5 } as any);
+      await drainPendingTeamDispatch({ cwd, stateDir, logsDir, maxPerTick: 5, onLeaderInput: markOwnedTeamInput });
     } catch {
       // Non-critical
     }
@@ -1026,7 +1070,7 @@ async function main() {
   // 6. Team leader nudge (lead session only): remind the leader to check teammate/mailbox state.
   if (!isTeamWorker && canWriteLeaderScopedState && !deepInterviewStateActive) {
     try {
-      await maybeNudgeTeamLeader({ cwd, stateDir, logsDir, preComputedLeaderStale });
+      await maybeNudgeTeamLeader({ cwd, stateDir, logsDir, preComputedLeaderStale, onLeaderInput: markOwnedTeamInput });
     } catch {
       // Non-critical
     }
@@ -1034,75 +1078,6 @@ async function main() {
 
   // 7. Dispatch native turn-complete hook event (best effort, post-dedupe)
   await dispatchTurnCompleteHookEvents(payload, cwd, payloadSessionId, getEffectiveSessionId());
-
-  // 8. Dispatch session-idle lifecycle notification (lead session only, best effort)
-  if (!isTeamWorker) {
-    try {
-      const { notifyLifecycle } = await import('../notifications/index.js');
-      const {
-        shouldSendIdleNotification,
-        recordIdleNotificationSent,
-        shouldSendSessionIdleHookEvent,
-        recordSessionIdleHookEventSent,
-      } = await import('../notifications/idle-cooldown.js');
-      const idleFingerprint = buildIdleNotificationFingerprint(payload);
-      const notifySessionId = getEffectiveSessionId();
-
-      const shouldNotifyLifecycle = notifySessionId && (
-        !canWriteLeaderScopedState
-        || shouldSendIdleNotification(stateDir, notifySessionId, idleFingerprint)
-      );
-      const shouldDispatchSessionIdleHookEvent = canWriteLeaderScopedState
-        && notifySessionId
-        && shouldSendSessionIdleHookEvent(stateDir, notifySessionId, idleFingerprint);
-
-      if (shouldNotifyLifecycle || shouldDispatchSessionIdleHookEvent) {
-        if (shouldNotifyLifecycle) {
-          const idleResult = await notifyLifecycle('session-idle', {
-            sessionId: notifySessionId,
-            projectPath: cwd,
-          }, undefined, {
-            persistScopedReceipts: canWriteLeaderScopedState,
-          });
-          if (canWriteLeaderScopedState && idleResult && idleResult.anySuccess) {
-            recordIdleNotificationSent(stateDir, notifySessionId, idleFingerprint);
-          }
-        }
-
-        if (shouldDispatchSessionIdleHookEvent) {
-          try {
-            const { buildNativeHookEvent } = await import('../hooks/extensibility/events.js');
-            const { dispatchHookEvent } = await import('../hooks/extensibility/dispatcher.js');
-            const event = buildNativeHookEvent('session-idle', {
-              ...buildOperationalContext({
-                cwd,
-                normalizedEvent: 'blocked',
-                sessionId: notifySessionId,
-                status: 'blocked',
-                extra: {
-                  project_path: cwd,
-                  reason: 'post_turn_idle_notification',
-                },
-              }),
-            }, {
-              session_id: notifySessionId,
-              thread_id: safeString(payload['thread-id'] || payload.thread_id || ''),
-              turn_id: safeString(payload['turn-id'] || payload.turn_id || ''),
-              mode: safeString(payload.mode || ''),
-            });
-            const hookDispatchResult = await dispatchHookEvent(event, { cwd });
-            if (hookDispatchResult.results.some((result) => result.ok)) {
-              recordSessionIdleHookEventSent(stateDir, notifySessionId, idleFingerprint);
-            }
-          } catch {
-            // Non-fatal
-          }
-        }
-      }
-    } catch {
-      // Non-fatal: notification module may not be built or config may not exist
-    }
-  }
 
   // 9. Auto-nudge: detect Codex stall patterns and automatically send a continuation prompt.
   //    Works for both leader and worker contexts.
@@ -1115,6 +1090,7 @@ async function main() {
         payload,
         context: isTeamWorker ? null : leaderWriteDecision!.context,
         syncResult: skillSyncResult,
+        onContinuation: markContinuation,
       });
     } catch {
       // Non-critical
@@ -1174,6 +1150,7 @@ async function main() {
               prompt: csText,
               submitKeyPresses: 2,
               submitDelayMs: 100,
+              onSubmit: markContinuation,
             });
             if (!sendResult.ok) {
               throw new Error(sendResult.error || sendResult.reason || 'send_failed');
@@ -1191,6 +1168,79 @@ async function main() {
       }
     } catch {
       // Non-critical: code-simplifier module may not be built yet
+    }
+  }
+  if (idleCandidate && !continued && leaderWriteDecision) {
+    for (const paneId of unboundTeamInputPanes) {
+      const binding = await verifyManagedPaneTargetAtPromptContext(paneId, cwd, leaderWriteDecision.context).catch(() => null);
+      if (binding?.ok) {
+        markContinuation();
+        break;
+      }
+    }
+  }
+
+  // Only report idle after all OMX follow-up producers have run.
+  if (idleCandidate && !continued && leaderWriteDecision?.scope && await isLeaderQuiescent({
+    cwd, stateDir, scope: leaderWriteDecision.scope, candidate: idleCandidate,
+  })) {
+    try {
+      const { notifyLifecycle } = await import('../notifications/index.js');
+      const {
+        shouldSendIdleNotification,
+        recordIdleNotificationSent,
+        shouldSendSessionIdleHookEvent,
+        recordSessionIdleHookEventSent,
+      } = await import('../notifications/idle-cooldown.js');
+      const idleFingerprint = buildIdleNotificationFingerprint(payload);
+      const notifySessionId = getEffectiveSessionId();
+
+      const shouldNotifyLifecycle = shouldSendIdleNotification(stateDir, notifySessionId, idleFingerprint);
+      const shouldDispatchSessionIdleHookEvent = shouldSendSessionIdleHookEvent(stateDir, notifySessionId, idleFingerprint);
+
+      if (shouldNotifyLifecycle || shouldDispatchSessionIdleHookEvent) {
+        if (shouldNotifyLifecycle) {
+          const idleResult = await notifyLifecycle('session-idle', {
+            sessionId: notifySessionId,
+            projectPath: cwd,
+          });
+          if (idleResult?.anySuccess) {
+            recordIdleNotificationSent(stateDir, notifySessionId, idleFingerprint);
+          }
+        }
+
+        if (shouldDispatchSessionIdleHookEvent) {
+          try {
+            const { buildNativeHookEvent } = await import('../hooks/extensibility/events.js');
+            const { dispatchHookEvent } = await import('../hooks/extensibility/dispatcher.js');
+            const event = buildNativeHookEvent('session-idle', {
+              ...buildOperationalContext({
+                cwd,
+                normalizedEvent: 'blocked',
+                sessionId: notifySessionId,
+                status: 'blocked',
+                extra: {
+                  project_path: cwd,
+                  reason: 'post_turn_idle_notification',
+                },
+              }),
+            }, {
+              session_id: notifySessionId,
+              thread_id: safeString(payload['thread-id'] || payload.thread_id || ''),
+              turn_id: safeString(payload['turn-id'] || payload.turn_id || ''),
+              mode: safeString(payload.mode || ''),
+            });
+            const hookDispatchResult = await dispatchHookEvent(event, { cwd });
+            if (hookDispatchResult.results.some((result) => result.ok)) {
+              recordSessionIdleHookEventSent(stateDir, notifySessionId, idleFingerprint);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: notification module may not be built or config may not exist
     }
   }
 }
