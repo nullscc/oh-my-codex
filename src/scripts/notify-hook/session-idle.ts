@@ -5,6 +5,7 @@ import {
   normalizeRunOutcome, normalizeTerminalLifecycleOutcome,
 } from '../../runtime/run-outcome.js';
 import { hasOpenQuestionForIdle } from '../../question/state.js';
+import type { NotificationTraceReason } from '../../notifications/decision-trace.js';
 import { TRACKED_WORKFLOW_MODES } from '../../state/workflow-transition.js';
 import {
   classifyNotifyLeaderObservation,
@@ -81,7 +82,8 @@ export async function isLeaderQuiescent({
   stateDir: string;
   scope: NotifyStateScope;
   candidate: IdleCandidate;
-}): Promise<boolean> {
+}, onSkip?: (reason: NotificationTraceReason) => void): Promise<boolean> {
+  let reason: NotificationTraceReason | undefined;
   try {
     const [activeMode, queuedExec, teams, questions] = await Promise.all([
       hasActiveModeWork(stateDir, scope),
@@ -89,14 +91,24 @@ export async function isLeaderQuiescent({
       listNotifyCanonicalActiveTeams(cwd, scope.targetSessionId, { readOnly: true }),
       hasOpenQuestionForIdle(cwd, scope.targetSessionId),
     ]);
-    if (activeMode || queuedExec || teams.length || questions) return false;
-    const tracking = await readSubagentTrackingStateStrict(cwd);
-    return tracking.ok
-      && isLeaderIdleCandidate(candidate, tracking.state)
-      && !observedNewerLeaderTurn(candidate, tracking.state)
-      && !summarizeSubagentSession(tracking.state, scope.targetSessionId)?.activeSubagentThreadIds.length;
+    // The mode probe also fails closed on malformed or contradictory records.
+    if (activeMode) reason = 'workflow_work_or_invalid_state';
+    else if (queuedExec) reason = 'pending_exec';
+    else if (teams.length) reason = 'active_team';
+    else if (questions) reason = 'pending_question';
+    else {
+      const tracking = await readSubagentTrackingStateStrict(cwd);
+      if (!tracking.ok) reason = 'tracking_unavailable';
+      else if (!isLeaderIdleCandidate(candidate, tracking.state)) reason = 'not_leader_turn';
+      else if (observedNewerLeaderTurn(candidate, tracking.state)) reason = 'superseded_turn';
+      else if (summarizeSubagentSession(tracking.state, scope.targetSessionId)?.activeSubagentThreadIds.length) {
+        reason = 'active_child';
+      }
+    }
   } catch {
     // An unreadable scoped record is not evidence of quiescence.
-    return false;
+    reason = 'scoped_state_unavailable';
   }
+  if (reason) onSkip?.(reason);
+  return reason === undefined;
 }

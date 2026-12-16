@@ -37,6 +37,11 @@ import {
   type ResolvedPromptTurnContext,
 } from '../hooks/prompt-session-provenance.js';
 import { readTeamModeConfig } from '../config/team-mode.js';
+import {
+  recordNotificationDecision,
+  startNotificationDecisionTrace,
+  type NotificationTraceReason,
+} from '../notifications/decision-trace.js';
 
 import {
   isLeaderIdleCandidate,
@@ -648,6 +653,12 @@ async function main() {
   const isTurnComplete = isTurnCompletePayload(payload);
   const isNotifyFallbackTaskComplete = isNotifyFallbackTaskCompletePayload(payload);
   const notifySource = safeString(payload.source).trim();
+  const payloadTurnId = safeString(payload['turn-id'] || payload.turn_id || '').trim();
+  const idleTrace = isTurnComplete ? startNotificationDecisionTrace('session-idle', {
+    sessionId: payloadSessionId,
+    turnId: payloadTurnId,
+  }) : undefined;
+  const skipIdle = (reason: NotificationTraceReason) => recordNotificationDecision(idleTrace, 'skipped', reason);
 
   // Team worker detection is authorized only by a syntactically valid internal identity.
   // Public OMX_TEAM_WORKER is a display alias and must never authorize worker or leader writes.
@@ -659,6 +670,7 @@ async function main() {
   if (hasTeamWorkerDeclaration && (!parsedInternalTeamWorker
     || (rawPublicTeamWorker !== '' && !parsedPublicTeamWorker)
     || (parsedPublicTeamWorker && parsedPublicTeamWorker.workerName !== parsedInternalTeamWorker.workerName))) {
+    skipIdle('worker_scope_unverified');
     return;
   }
   const parsedTeamWorker = parsedInternalTeamWorker;
@@ -668,7 +680,10 @@ async function main() {
     ? await resolveTeamStateDirForWorker(cwd, parsedTeamWorker)
     : null;
   const workerStateRootResolved = !isTeamWorker || !!resolvedWorkerStateDir;
-  if (isTeamWorker && !workerStateRootResolved) return;
+  if (isTeamWorker && !workerStateRootResolved) {
+    skipIdle('worker_scope_unverified');
+    return;
+  }
   const stateDir = resolvedWorkerStateDir || getBaseStateDir(cwd);
   const logsDir = join(cwd, '.omx', 'logs');
   const omxDir = join(cwd, '.omx');
@@ -676,13 +691,17 @@ async function main() {
     ? null
     : await resolveLeaderNotifyWriteDecision(cwd, stateDir, rawPayloadSessionId);
   if (!isTeamWorker && leaderWriteDecision?.context.status === 'rejected') {
+    skipIdle('session_scope_rejected');
     await appendPromptSessionProvenanceRejection(
       leaderWriteDecision.pointerContext,
       leaderWriteDecision.context.diagnostic,
     ).catch(() => {});
     return;
   }
-  if (!isTeamWorker && leaderWriteDecision?.context.status === 'suppressed-target-child') return;
+  if (!isTeamWorker && leaderWriteDecision?.context.status === 'suppressed-target-child') {
+    skipIdle('child_turn');
+    return;
+  }
   const leaderAuthorization = leaderWriteDecision?.context.status === 'authorized'
     ? leaderWriteDecision.context.authorization
     : null;
@@ -691,6 +710,7 @@ async function main() {
     ? ''
     : leaderWriteDecision?.scope?.targetSessionId || '';
   const getEffectiveSessionId = () => currentOmxSessionId || payloadSessionId;
+  if (idleTrace && currentOmxSessionId) idleTrace.sessionId = currentOmxSessionId;
 
   // Ensure directories exist
   await mkdir(logsDir, { recursive: true }).catch(() => {});
@@ -722,6 +742,7 @@ async function main() {
         );
         dedupeState.recent_turns = pruneRecentTurns(dedupeState.recent_turns, now);
         if (dedupeState.recent_turns[key]) {
+          skipIdle('duplicate_turn');
           process.exit(0);
         }
         dedupeState.recent_turns[key] = now;
@@ -737,20 +758,26 @@ async function main() {
   // Classify before this completion can supply the tracker's first leader observation.
   const idleType = safeString(payload.type).trim().toLowerCase();
   let idleCandidate;
-  if (leaderWriteDecision?.scope && payload.omx_idle_veto !== true
-    && (idleType === 'agent-turn-complete' || idleType === 'turn-complete')) {
+  let idleCandidateSkip: NotificationTraceReason = 'session_scope_missing';
+  if (isTeamWorker) idleCandidateSkip = 'team_worker';
+  else if (payload.omx_idle_veto === true) idleCandidateSkip = 'completion_vetoed';
+  else if (idleType !== 'agent-turn-complete' && idleType !== 'turn-complete') {
+    idleCandidateSkip = 'completion_type_not_eligible';
+  } else if (leaderWriteDecision?.scope) {
     const candidate = {
       sessionId: getEffectiveSessionId(),
       nativeLeaderId: leaderWriteDecision.nativeLeaderId,
       threadId: payloadThreadId.trim(),
-      turnId: safeString(payload['turn-id'] || payload.turn_id || '').trim(),
+      turnId: payloadTurnId,
       source: notifySource,
       rolloutCompletion: isNotifyFallbackTaskComplete,
     };
     const tracking = await readSubagentTrackingStateStrict(cwd).catch(() => null);
-    if (tracking?.ok && isLeaderIdleCandidate(candidate, tracking.state) && !observedNewerLeaderTurn(candidate, tracking.state)) {
-      idleCandidate = candidate;
-    }
+    if (notifySource && !isNotifyFallbackTaskComplete) idleCandidateSkip = 'completion_source_not_eligible';
+    else if (!tracking?.ok) idleCandidateSkip = 'tracking_unavailable';
+    else if (!isLeaderIdleCandidate(candidate, tracking.state)) idleCandidateSkip = 'not_leader_turn';
+    else if (observedNewerLeaderTurn(candidate, tracking.state)) idleCandidateSkip = 'superseded_turn';
+    else idleCandidate = candidate;
   }
 
   // 0.5. Observe trusted turn completion. The tracker owns ordered updates and
@@ -1177,9 +1204,11 @@ async function main() {
   }
 
   // Only report idle after all OMX follow-up producers have run.
+  if (!idleCandidate) skipIdle(idleCandidateSkip);
+  else if (continued) skipIdle('continuation_scheduled');
   if (idleCandidate && !continued && leaderWriteDecision?.scope && await isLeaderQuiescent({
     cwd, stateDir, scope: leaderWriteDecision.scope, candidate: idleCandidate,
-  })) {
+  }, skipIdle)) {
     try {
       const { notifyLifecycle } = await import('../notifications/index.js');
       const {
@@ -1193,13 +1222,14 @@ async function main() {
 
       const shouldNotifyLifecycle = shouldSendIdleNotification(stateDir, notifySessionId, idleFingerprint);
       const shouldDispatchSessionIdleHookEvent = shouldSendSessionIdleHookEvent(stateDir, notifySessionId, idleFingerprint);
+      if (!shouldNotifyLifecycle) skipIdle('idle_cooldown_or_duplicate');
 
       if (shouldNotifyLifecycle || shouldDispatchSessionIdleHookEvent) {
         if (shouldNotifyLifecycle) {
           const idleResult = await notifyLifecycle('session-idle', {
             sessionId: notifySessionId,
             projectPath: cwd,
-          });
+          }, undefined, { notificationTrace: idleTrace });
           if (idleResult?.anySuccess) {
             recordIdleNotificationSent(stateDir, notifySessionId, idleFingerprint);
           }
@@ -1236,6 +1266,7 @@ async function main() {
         }
       }
     } catch {
+      skipIdle('lifecycle_unavailable');
       // Non-fatal: notification module may not be built or config may not exist
     }
   }

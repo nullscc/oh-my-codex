@@ -38,6 +38,7 @@ import { getOpenClawConfig, resolveGateway } from "./config.js";
 import { wakeGateway, wakeCommandGateway, interpolateInstruction, isCommandGateway } from "./dispatcher.js";
 import { basename } from "path";
 import { getCurrentTmuxSession, sanitizeTmuxAlertText } from "../notifications/tmux.js";
+import { recordNotificationDecision, type NotificationDecisionTrace } from "../notifications/decision-trace.js";
 
 /** Whether debug logging is enabled */
 const DEBUG = process.env.OMX_OPENCLAW_DEBUG === "1";
@@ -76,13 +77,20 @@ function buildWhitelistedContext(context: OpenClawContext): OpenClawContext {
 export async function wakeOpenClaw(
   event: OpenClawHookEvent,
   context: OpenClawContext,
+  trace?: NotificationDecisionTrace,
 ): Promise<OpenClawResult | null> {
   try {
     const config = getOpenClawConfig();
-    if (!config) return null;
+    if (!config) {
+      recordNotificationDecision(trace, 'skipped', 'openclaw_unavailable');
+      return null;
+    }
 
     const resolved = resolveGateway(config, event);
-    if (!resolved) return null;
+    if (!resolved) {
+      recordNotificationDecision(trace, 'skipped', 'no_openclaw_gateway');
+      return null;
+    }
 
     const { gatewayName, gateway, instruction } = resolved;
 
@@ -139,7 +147,7 @@ export async function wakeOpenClaw(
 
     if (isCommandGateway(gateway)) {
       // Command gateway: execute shell command with shell-escaped variables
-      result = await wakeCommandGateway(gatewayName, gateway, variables);
+      result = await wakeCommandGateway(gatewayName, gateway, variables, trace);
     } else {
       // HTTP gateway: send JSON payload
       const payload = {
@@ -157,7 +165,9 @@ export async function wakeOpenClaw(
         ...(replyThread !== undefined && { threadId: replyThread }),
         context: buildWhitelistedContext(enrichedContext),
       };
+      recordNotificationDecision(trace, 'handoff', 'http_gateway');
       result = await wakeGateway(gatewayName, gateway, payload);
+      recordNotificationDecision(trace, 'result', result.success ? 'gateway_succeeded' : 'gateway_failed');
     }
 
     if (DEBUG) {
@@ -166,6 +176,7 @@ export async function wakeOpenClaw(
 
     return result;
   } catch (error) {
+    recordNotificationDecision(trace, 'result', 'gateway_failed');
     // Never let OpenClaw failures propagate to hooks
     if (DEBUG) {
       console.error(`[openclaw] wakeOpenClaw error:`, error instanceof Error ? error.message : error);

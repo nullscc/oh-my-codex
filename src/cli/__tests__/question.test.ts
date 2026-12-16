@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -26,7 +26,9 @@ async function makeRepo(): Promise<string> {
 }
 
 function makeQuestionCliEnv(cwd: string, overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: join(cwd, '.test-codex') };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env, CODEX_HOME: join(cwd, '.test-codex'), XDG_STATE_HOME: join(cwd, '.test-xdg-state'),
+  };
   for (const key of Object.keys(env)) {
     if (/^(OMX_(NOTIFY_|OPENCLAW|DISCORD_|TELEGRAM_|SLACK_)|OPENCLAW_)/.test(key)) delete env[key];
   }
@@ -166,6 +168,9 @@ describe('omx question CLI', () => {
   for (const testCase of ['ordinary question', 'disabled notifications', 'insufficient verbosity', 'unavailable renderer'] as const) {
     it(`does not notify for ${testCase}`, async (t) => {
       const cwd = await makeRepo();
+      const debugDir = join(cwd, '.test-xdg-state', 'omx');
+      await mkdir(debugDir, { recursive: true });
+      await writeFile(join(debugDir, 'notify-debug.enabled'), '');
       const rendererUnavailable = testCase === 'unavailable renderer';
       const deliveries = await captureQuestionNotifications(t, cwd, {
         enabled: testCase !== 'disabled notifications',
@@ -206,6 +211,22 @@ describe('omx question CLI', () => {
       assert.equal(code, rendererUnavailable ? 1 : 0);
       assert.equal(JSON.parse(stdout).ok, !rendererUnavailable);
       assert.deepEqual(deliveries, []);
+      const debugLog = join(debugDir, 'notify-debug.jsonl');
+      if (testCase === 'ordinary question') {
+        await assert.rejects(access(debugLog), { code: 'ENOENT' });
+      } else {
+        const rows = (await readFile(debugLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+        assert.deepEqual(rows.map(row => row.stage), ['candidate', 'skipped']);
+        assert.equal(rows[1].reason, {
+          'disabled notifications': 'notifications_disabled',
+          'insufficient verbosity': 'verbosity_gate',
+          'unavailable renderer': 'question_renderer_failed',
+        }[testCase]);
+        assert.equal(rows[1].trace_id, rows[0].trace_id);
+        assert.match(rows[0].question_id, /^question-/);
+        assert.equal(rows[0].session_id, 'sess-q');
+        assert.doesNotMatch(JSON.stringify(rows), /Pick one/);
+      }
     });
   }
 

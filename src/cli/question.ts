@@ -29,6 +29,7 @@ import {
 } from '../question/renderer.js';
 import { normalizeQuestionInput } from '../question/types.js';
 import { runQuestionUi } from '../question/ui.js';
+import { recordNotificationDecision, startNotificationDecisionTrace } from '../notifications/decision-trace.js';
 
 const DEFAULT_QUESTION_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 const QUESTION_NOTIFICATION_EXIT_GRACE_MS = 750;
@@ -325,6 +326,7 @@ export async function questionCommand(args: string[]): Promise<void> {
   }
 
   const input = normalizeQuestionInput(rawInput);
+  const deepInterview = isDeepInterviewQuestionSource(input.source);
   const cwd = process.cwd();
   const policy = await evaluateQuestionPolicy({
     cwd,
@@ -332,6 +334,10 @@ export async function questionCommand(args: string[]): Promise<void> {
     questionSource: input.source,
   });
   if (!policy.allowed) {
+    if (deepInterview) {
+      const trace = startNotificationDecisionTrace('ask-user-question', { sessionId: input.session_id });
+      recordNotificationDecision(trace, 'skipped', 'question_policy_blocked');
+    }
     printJson({
       ok: false,
       error: {
@@ -344,7 +350,7 @@ export async function questionCommand(args: string[]): Promise<void> {
   }
 
   let directDeepInterviewObligation: DeepInterviewQuestionEnforcementState | null = null;
-  if (isDeepInterviewQuestionSource(input.source) && policy.sessionId) {
+  if (deepInterview && policy.sessionId) {
     directDeepInterviewObligation = await readOwningAutopilotDeepInterviewObligation(
       cwd,
       policy.sessionId,
@@ -357,6 +363,8 @@ export async function questionCommand(args: string[]): Promise<void> {
         directDeepInterviewObligation,
       );
       if (autopilotWaitClaim === 'blocked') {
+        const trace = startNotificationDecisionTrace('ask-user-question', { sessionId: policy.sessionId });
+        recordNotificationDecision(trace, 'skipped', 'autopilot_wait_blocked');
         printJson({
           ok: false,
           error: {
@@ -381,6 +389,11 @@ export async function questionCommand(args: string[]): Promise<void> {
     timeoutMs: waitTimeoutMs,
   });
 
+  const trace = deepInterview ? startNotificationDecisionTrace('ask-user-question', {
+    sessionId: record.session_id,
+    questionId: record.question_id,
+  }) : undefined;
+  let checkedPrompting = false;
   let finalRecord;
   let waitingForAnswer = false;
   let notification: Promise<unknown> | undefined;
@@ -395,14 +408,17 @@ export async function questionCommand(args: string[]): Promise<void> {
       sessionId: policy.sessionId,
     });
     const promptingRecord = await markQuestionPrompting(recordPath, renderer);
+    checkedPrompting = true;
     if (promptingRecord.status === 'prompting' && isDeepInterviewQuestionSource(promptingRecord.source)) {
       notification = import('../notifications/index.js')
         .then(({ notifyLifecycle }) => notifyLifecycle('ask-user-question', {
           sessionId: promptingRecord.session_id ?? promptingRecord.question_id,
           projectPath: cwd,
           question: promptingRecord.question,
-        }, undefined, { persistScopedReceipts: Boolean(promptingRecord.session_id) }))
-        .catch(() => { /* Notifications must not interfere with answering. */ });
+        }, undefined, { persistScopedReceipts: Boolean(promptingRecord.session_id), notificationTrace: trace }))
+        .catch(() => { recordNotificationDecision(trace, 'skipped', 'lifecycle_unavailable'); });
+    } else {
+      recordNotificationDecision(trace, 'skipped', 'question_not_prompting');
     }
     if (renderer.renderer === 'inline-tty') {
       await runQuestionUi(
@@ -419,6 +435,7 @@ export async function questionCommand(args: string[]): Promise<void> {
       ),
     });
   } catch (error) {
+    if (!checkedPrompting) recordNotificationDecision(trace, 'skipped', 'question_renderer_failed');
     let message = extractErrorMessage(error);
     const code = error instanceof QuestionRendererLaunchError
       ? error.code

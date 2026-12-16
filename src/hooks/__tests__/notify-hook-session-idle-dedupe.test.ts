@@ -104,7 +104,7 @@ async function withIdleFixture(run: (fixture: {
       })),
       notify: (turnId, fields) => {
         const result = runNotifyHook(repoRoot, wd, `Distinct completed turn: ${turnId}`, turnId, {
-          CODEX_HOME: wd, OMX_OPENCLAW: '0', OMX_OPENCLAW_COMMAND: '0',
+          CODEX_HOME: wd, XDG_STATE_HOME: join(wd, '.debug-state'), OMX_OPENCLAW: '0', OMX_OPENCLAW_COMMAND: '0',
         }, null, { thread_id: nativeThread, ...fields });
         assert.equal(result.status, 0, result.stderr || result.stdout);
       },
@@ -117,6 +117,41 @@ async function withIdleFixture(run: (fixture: {
 }
 
 describe('notify-hook session-idle dedupe', () => {
+  it('records the turn ID and exact idle veto without logging turn output or changing delivery decisions', async () => {
+    await withIdleFixture(async ({ cwd, writePointer, notify, scope, idleCount }) => {
+      await writePointer(true);
+      const debugDir = join(cwd, '.debug-state', 'omx');
+      await mkdir(debugDir, { recursive: true });
+      const marker = join(debugDir, 'notify-debug.enabled');
+      const log = join(debugDir, 'notify-debug.jsonl');
+      await writeFile(marker, '');
+
+      notify('failed-rollout', { omx_idle_veto: true });
+      const modePath = join(scope, 'autopilot-state.json');
+      await writeFile(modePath, JSON.stringify({ mode: 'autopilot', active: true, run_outcome: 'continue', session_id: SESSION_ID }));
+      notify('active-work');
+      await rm(modePath);
+      notify('final');
+      notify('final');
+      assert.equal(await idleCount(), 1);
+
+      const raw = await readFile(log, 'utf8');
+      const skips = raw.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.stage === 'skipped');
+      assert.deepEqual(skips.map(row => [row.turn_id, row.reason]), [
+        ['failed-rollout', 'completion_vetoed'],
+        ['active-work', 'workflow_work_or_invalid_state'],
+        ['final', 'notifications_disabled'],
+        ['final', 'duplicate_turn'],
+      ]);
+      assert.ok(skips.every(row => row.session_id === SESSION_ID));
+      assert.doesNotMatch(raw, /Distinct completed turn/);
+      await rm(marker);
+      notify('trace-off');
+      assert.equal(await idleCount(), 2);
+      assert.equal(await readFile(log, 'utf8'), raw);
+    });
+  });
+
   it('keeps the newest ordered turn through C → stale A → stale B without losing turn bookkeeping', async () => {
     await withIdleFixture(async ({ writePointer, notify, stateDir, nativeThread, idleCount, turnCount }) => {
       await writePointer(true);
