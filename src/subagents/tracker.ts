@@ -1121,14 +1121,103 @@ export function recordSubagentTurn(state: SubagentTrackingState, input: RecordSu
   return normalized;
 }
 
-export async function recordSubagentTurnForSession(cwd: string, input: RecordSubagentTurnInput): Promise<SubagentTrackingState> {
+function updateSubagentTrackingForSession(
+  cwd: string,
+  update: (state: SubagentTrackingState) => SubagentTrackingState,
+): SubagentTrackingState {
   return withCrossProcessFileLockSync(subagentTrackingPath(cwd), (context) => {
     const strict = readSubagentTrackingStateStrictSync(cwd);
     if (!strict.ok) throw new Error('Malformed subagent tracker authority state');
-    const next = recordSubagentTurn(strict.state, input);
-    context.assertOwnership();
-    writeSubagentTrackingStateSync(cwd, next, context.publish);
+    const next = update(strict.state);
+    if (next !== strict.state) {
+      context.assertOwnership();
+      writeSubagentTrackingStateSync(cwd, next, context.publish);
+    }
     return next;
+  });
+}
+
+export async function recordSubagentTurnForSession(cwd: string, input: RecordSubagentTurnInput): Promise<SubagentTrackingState> {
+  return updateSubagentTrackingForSession(cwd, (state) => recordSubagentTurn(state, input));
+}
+
+export function isOlderOrderedCodexTurn(turnId?: string, lastTurnId?: string): boolean {
+  // UUIDv7 has a 48-bit timestamp. Its random bits don't order turns that
+  // share a millisecond; legacy/non-v7 IDs do not establish order at all.
+  const v7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  return Boolean(turnId && lastTurnId && v7.test(turnId) && v7.test(lastTurnId)
+    && turnId.slice(0, 13).toLowerCase() < lastTurnId.slice(0, 13).toLowerCase());
+}
+
+export function hasNativeChildObservation(state: SubagentTrackingState, threadId: string): boolean {
+  return Object.values(state.sessions).some((session) => {
+    const thread = session.threads[threadId];
+    return Boolean(thread && (thread.native_started_at || thread.direct_child_root_id
+      || thread.provenance_kind === NATIVE_SUBAGENT_PROVENANCE
+      || (thread.kind === 'subagent' && thread.completion_source === 'native_stop_event')));
+  });
+}
+
+/** Share the same leader boundary for tracker updates and idle observations. */
+export function classifyNotifyLeaderObservation(
+  state: SubagentTrackingState,
+  { sessionId, threadId, nativeLeaderId, rolloutCompletion }: {
+    sessionId: string;
+    threadId: string;
+    nativeLeaderId?: string;
+    rolloutCompletion: boolean;
+  },
+): 'native-leader' | 'legacy-leader' | null {
+  if (nativeLeaderId) {
+    // A verified binding supersedes descriptive aliases, not real native children.
+    return threadId === nativeLeaderId && !hasNativeChildObservation(state, threadId) ? 'native-leader' : null;
+  }
+  // Rollouts copy the selected session ID for child logs as well. They cannot
+  // establish a leader identity that has not been independently verified.
+  if (rolloutCompletion || hasLeaderSubagentCollision(state, threadId)) return null;
+  const trackedLeader = state.sessions[sessionId]?.leader_thread_id;
+  return !trackedLeader || trackedLeader === threadId ? 'legacy-leader' : null;
+}
+
+/** Observe a notify completion without manufacturing native leader/child evidence. */
+export async function recordNotifyTurnForSession(cwd: string, input: {
+  sessionId: string;
+  threadId: string;
+  turnId?: string;
+  mode?: string;
+  nativeLeaderId?: string;
+  rolloutCompletion: boolean;
+}): Promise<SubagentTrackingState> {
+  return updateSubagentTrackingForSession(cwd, (state) => {
+    const { sessionId, threadId, turnId, nativeLeaderId, rolloutCompletion } = input;
+    const session = state.sessions[sessionId];
+    const thread = session?.threads[threadId];
+    const leader = classifyNotifyLeaderObservation(state, input);
+    const verifiedLeader = leader === 'native-leader';
+    // A bare host callback says nothing about new child liveness. Rollout
+    // completion can close an already known child but can't bootstrap a leader.
+    if (!leader
+      && !(rolloutCompletion && nativeLeaderId !== threadId && isTrustedSubagentThread(session, threadId))) {
+      return state;
+    }
+    if (isOlderOrderedCodexTurn(turnId, thread?.last_turn_id)) {
+      if (!thread) return state;
+      return { ...state, sessions: { ...state.sessions, [sessionId]: { ...session,
+        threads: { ...session.threads, [threadId]: { ...thread, turn_count: thread.turn_count + 1 } },
+      } } };
+    }
+    // Prefer an independently verified native binding to descriptive aliases
+    // seeded by older watchers. Native child observations above are immutable.
+    if (verifiedLeader && session) {
+      session.leader_thread_id = threadId;
+      if (thread?.kind === 'subagent') thread.kind = 'leader';
+    }
+    if (rolloutCompletion && thread?.completion_source === 'native_stop_event' && thread.last_completed_turn_id === turnId) return state;
+    return recordSubagentTurn(state, {
+      sessionId, threadId, turnId, mode: input.mode,
+      ...(verifiedLeader ? { kind: 'leader', leaderThreadId: threadId } : {}),
+      ...(rolloutCompletion ? { completed: true, completionSource: 'notify-fallback-watcher' } : {}),
+    });
   });
 }
 

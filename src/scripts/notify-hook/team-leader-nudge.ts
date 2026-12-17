@@ -657,6 +657,7 @@ export async function maybeNudgeTeamLeader({
   preComputedLeaderStale,
   allowFreshMailboxNudges = true,
   source = 'notify_hook',
+  onLeaderInput = undefined as ((ownerSessionId: string, paneId: string) => void) | undefined,
 }) {
   const intervalMs = resolveLeaderNudgeIntervalMs();
   const idleCooldownMs = resolveLeaderAllIdleNudgeCooldownMs();
@@ -749,7 +750,7 @@ export async function maybeNudgeTeamLeader({
         hudPaneId = safeString(raw && raw.hud_pane_id ? raw.hud_pane_id : '').trim();
         leaderPanePid = positivePanePid(raw && raw.leader_pane_pid);
         tmuxPaneOwnerId = typeof raw?.tmux_pane_owner_id === 'string' ? raw.tmux_pane_owner_id.trim() : '';
-        ownerSessionId = safeString(raw && raw.leader && raw.leader.session_id ? raw.leader.session_id : '').trim();
+        ownerSessionId = safeString(raw?.leader?.session_id || raw?.leader_session_id).trim();
         if (Array.isArray(raw && raw.workers)) workers = raw.workers;
       }
     } catch {
@@ -1234,6 +1235,7 @@ export async function maybeNudgeTeamLeader({
           expectedPanePid: leaderPanePid,
           expectedPaneOwnerId: tmuxPaneOwnerId,
           expectedHudPaneId: hudPaneId,
+          onSubmit: () => onLeaderInput?.(ownerSessionId, canonicalLeaderPaneId),
         });
         if (!sendResult.ok) {
           throw new Error(sendResult.error || sendResult.reason);
@@ -1254,6 +1256,7 @@ export async function maybeNudgeTeamLeader({
           expectedPanePid: leaderPanePid,
           expectedPaneOwnerId: tmuxPaneOwnerId,
           expectedHudPaneId: hudPaneId,
+          onSubmit: () => onLeaderInput?.(ownerSessionId, canonicalLeaderPaneId),
         });
         if (!sendResult.ok) {
           throw new Error(sendResult.error || sendResult.reason);

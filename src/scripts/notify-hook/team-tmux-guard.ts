@@ -397,6 +397,7 @@ export async function sendPaneInput({
   expectedPaneOwnerId = undefined,
   expectedHudPaneId = undefined,
   submitKey = 'Enter',
+  onSubmit,
 }: any): Promise<any> {
   const target = safeString(paneTarget).trim();
   if (!target) {
@@ -476,6 +477,12 @@ export async function sendPaneInput({
   };
 
   let bufferSet = false;
+  let submitted = false;
+  const observeSubmission = () => {
+    if (submitted) return;
+    submitted = true;
+    onSubmit?.();
+  };
   try {
     if (typePrompt) {
       try {
@@ -555,6 +562,7 @@ export async function sendPaneInput({
       const queueProof = await verifyForEffect();
       if (!queueProof.ok) return exactPaneUnavailableResult(target, queueProof, { argv });
       await runProcess('tmux', ['send-keys', '-t', target, 'Tab'], 3000);
+      observeSubmission();
       if (submitDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
       }
@@ -566,6 +574,7 @@ export async function sendPaneInput({
       const submitProof = await verifyForEffect();
       if (!submitProof.ok) return exactPaneUnavailableResult(target, submitProof, { argv });
       await runProcess('tmux', submit, 3000);
+      observeSubmission();
     }
     return { ok: true, sent: true, reason: 'sent', paneTarget: target, argv, exactPaneProof };
   } catch (error) {

@@ -266,6 +266,20 @@ export async function injectExecFollowup(
   return { queued, queuePath };
 }
 
+/** Observe the actual follow-up queue without quarantining or rewriting it. */
+export async function hasPendingExecFollowup(cwd: string, sessionId: string): Promise<boolean> {
+  const id = normalizeSessionId(sessionId);
+  try {
+    const queue = JSON.parse(await readFile(sessionQueuePath(cwd, id), "utf-8")) as Partial<ExecFollowupQueue> | null;
+    if (queue?.session_id !== id || !Array.isArray(queue.records)) return true;
+    return queue.records.some((record) => record?.session_id !== id
+      || typeof record.delivered_at !== "string" || !record.delivered_at);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export async function readPendingExecFollowups(
   cwd: string,
   sessionId: string,

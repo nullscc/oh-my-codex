@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, type TestContext } from 'node:test';
 import { questionCommand } from '../question.js';
 import { AUTOPILOT_DEEP_INTERVIEW_QUESTION_OWNER_ENV } from '../../question/autopilot-wait.js';
 import { readQuestionEvents } from '../../question/events.js';
@@ -25,10 +27,15 @@ async function makeRepo(): Promise<string> {
 }
 
 function makeQuestionCliEnv(cwd: string, overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...overrides, OMX_ROOT: cwd };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env, CODEX_HOME: join(cwd, '.test-codex'), XDG_STATE_HOME: join(cwd, '.test-xdg-state'),
+  };
+  for (const key of Object.keys(env)) {
+    if (/^(OMX_(NOTIFY_|OPENCLAW|DISCORD_|TELEGRAM_|SLACK_)|OPENCLAW_)/.test(key)) delete env[key];
+  }
   delete env.OMX_STATE_ROOT;
   delete env.OMX_TEAM_STATE_ROOT;
-  return env;
+  return { ...env, ...overrides, OMX_ROOT: cwd };
 }
 
 afterEach(async () => {
@@ -61,10 +68,208 @@ async function waitForQuestionRenderer(recordPath: string): Promise<Awaited<Retu
   return readQuestionRecord(recordPath);
 }
 
+async function captureQuestionNotifications(
+  t: TestContext,
+  cwd: string,
+  { enabled = true, verbosity = 'agent', holdResponse = false } = {},
+) {
+  const deliveries: Array<{ event: string; sessionId: string; projectPath: string; instruction: string; context: { question: string; tmuxTail?: string } }> = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    deliveries.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (!holdResponse) response.writeHead(200).end();
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const codexHome = join(cwd, '.test-codex');
+  await mkdir(codexHome);
+  await writeFile(join(codexHome, '.omx-config.json'), JSON.stringify({
+    notifications: {
+      enabled,
+      verbosity,
+      custom_webhook_command: {
+        url: `http://127.0.0.1:${address.port}/`,
+        events: ['ask-user-question'],
+        instruction: '{{question}}',
+        timeout: 10_000,
+      },
+    },
+  }));
+  return deliveries;
+}
+
+async function waitForDelivery<T>(deliveries: T[], number: number): Promise<T> {
+  for (let attempt = 0; attempt < 100 && deliveries.length < number; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(deliveries.length, number, 'expected exactly one delivery for each prompting round');
+  return deliveries[number - 1];
+}
+
 describe('omx question CLI', () => {
   beforeEach(() => {
     originalProcessExitCode = process.exitCode;
     process.exitCode = undefined;
+  });
+
+  it('notifies once per rendered deep-interview round even when the receiver does not respond', { timeout: 7_000 }, async (t) => {
+    const cwd = await makeRepo();
+    const deliveries = await captureQuestionNotifications(t, cwd, { holdResponse: true });
+    const question = "Which scope for '测试'?";
+    const questionsDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions');
+    for (const number of [1, 2]) {
+      const child = spawn(process.execPath, [omxBin, 'question', '--input', JSON.stringify({
+        session_id: 'sess-q', source: 'deep-interview', question,
+        options: [{ label: 'Private option', value: 'private-answer' }], allow_other: false,
+      }), '--json'], {
+        cwd,
+        env: makeQuestionCliEnv(cwd, {
+          OMX_OPENCLAW: '1',
+          OMX_QUESTION_TEST_RENDERER: 'noop',
+          OMX_QUESTION_WAIT_TIMEOUT_MS: '8000',
+        }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      t.after(() => { child.kill(); });
+      let stdout = '';
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      const done = once(child, 'close');
+      const recordPath = join(questionsDir, await waitForQuestionRecordFile(questionsDir, () => stdout));
+      const record = await waitForQuestionRenderer(recordPath);
+      assert.equal(record?.status, 'prompting');
+      const delivery = await waitForDelivery(deliveries, number);
+      assert.equal(delivery.event, 'ask-user-question');
+      assert.equal(delivery.sessionId, 'sess-q');
+      assert.equal(delivery.projectPath, cwd);
+      assert.equal(delivery.instruction, question);
+      assert.equal(delivery.context.question, question);
+      assert.equal(delivery.context.tmuxTail, undefined);
+      assert.doesNotMatch(JSON.stringify(delivery), /Private option|private-answer/);
+
+      const answer = spawnSync(process.execPath, [omxBin, 'question',
+        '--answer-question-id', record.question_id, '--session-id', 'sess-q', '--answer', JSON.stringify({
+          answer: { kind: 'option', value: 'private-answer', selected_labels: ['Private option'], selected_values: ['private-answer'] },
+        }), '--json'], { cwd, env: makeQuestionCliEnv(cwd, { OMX_OPENCLAW: '1' }), encoding: 'utf8' });
+      assert.equal(answer.status, 0, answer.stdout || answer.stderr);
+      const [code] = await done;
+      assert.equal(code, 0);
+      assert.equal(JSON.parse(stdout).answers[0].answer.value, 'private-answer');
+      assert.equal(deliveries.length, number);
+      await rm(recordPath);
+    }
+  });
+
+  for (const testCase of ['ordinary question', 'disabled notifications', 'insufficient verbosity', 'unavailable renderer'] as const) {
+    it(`does not notify for ${testCase}`, async (t) => {
+      const cwd = await makeRepo();
+      const debugDir = join(cwd, '.test-xdg-state', 'omx');
+      await mkdir(debugDir, { recursive: true });
+      await writeFile(join(debugDir, 'notify-debug.enabled'), '');
+      const rendererUnavailable = testCase === 'unavailable renderer';
+      const deliveries = await captureQuestionNotifications(t, cwd, {
+        enabled: testCase !== 'disabled notifications',
+        verbosity: testCase === 'insufficient verbosity' ? 'session' : 'agent',
+      });
+      const child = spawn(process.execPath, [omxBin, 'question', '--input', JSON.stringify({
+        session_id: 'sess-q',
+        source: testCase === 'ordinary question' ? 'ordinary' : 'deep-interview',
+        question: 'Pick one',
+        options: [{ label: 'A', value: 'a' }],
+        allow_other: false,
+      }), '--json'], {
+        cwd,
+        env: makeQuestionCliEnv(cwd, {
+          OMX_OPENCLAW: '1',
+          OMX_QUESTION_TEST_RENDERER: rendererUnavailable ? '' : 'noop',
+          OMX_QUESTION_WAIT_TIMEOUT_MS: '8000',
+          TMUX: '',
+          TMUX_PANE: '',
+          OMX_QUESTION_RETURN_PANE: '',
+          OMX_LEADER_PANE_ID: '',
+        }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      t.after(() => { child.kill(); });
+      const done = once(child, 'close');
+      let stdout = '';
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      if (!rendererUnavailable) {
+        const questionsDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions');
+        const recordPath = join(questionsDir, await waitForQuestionRecordFile(questionsDir, () => stdout));
+        assert.equal((await waitForQuestionRenderer(recordPath))?.status, 'prompting');
+        await markQuestionAnswered(recordPath, {
+          kind: 'option', value: 'a', selected_labels: ['A'], selected_values: ['a'],
+        });
+      }
+      const [code] = await done;
+      assert.equal(code, rendererUnavailable ? 1 : 0);
+      assert.equal(JSON.parse(stdout).ok, !rendererUnavailable);
+      assert.deepEqual(deliveries, []);
+      const debugLog = join(debugDir, 'notify-debug.jsonl');
+      if (testCase === 'ordinary question') {
+        await assert.rejects(access(debugLog), { code: 'ENOENT' });
+      } else {
+        const rows = (await readFile(debugLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+        assert.deepEqual(rows.map(row => row.stage), ['candidate', 'skipped']);
+        assert.equal(rows[1].reason, {
+          'disabled notifications': 'notifications_disabled',
+          'insufficient verbosity': 'verbosity_gate',
+          'unavailable renderer': 'question_renderer_failed',
+        }[testCase]);
+        assert.equal(rows[1].trace_id, rows[0].trace_id);
+        assert.match(rows[0].question_id, /^question-/);
+        assert.equal(rows[0].session_id, 'sess-q');
+        assert.doesNotMatch(JSON.stringify(rows), /Pick one/);
+      }
+    });
+  }
+
+  it('does not notify if an answer wins before the prompting transition', async (t) => {
+    const cwd = await makeRepo();
+    const deliveries = await captureQuestionNotifications(t, cwd);
+    const stateModule = new URL('../../question/state.js', import.meta.url).href;
+    const cliModule = new URL('../question.js', import.meta.url).href;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      const rename = fs.rename;
+      let answered = false, state;
+      fs.rename = async (from, to) => {
+        await rename(from, to);
+        if (!answered && to.includes(${JSON.stringify(`${sep}questions${sep}`)}) && to.endsWith('.json')) {
+          answered = true;
+          await state.markQuestionAnswered(to, {
+            kind: 'option', value: 'a', selected_labels: ['A'], selected_values: ['a'],
+          });
+        }
+      };
+      syncBuiltinESMExports();
+      state = await import(${JSON.stringify(stateModule)});
+      const { questionCommand } = await import(${JSON.stringify(cliModule)});
+      await questionCommand(['--input', JSON.stringify({
+        session_id: 'sess-q', source: 'deep-interview', question: 'Pick one',
+        options: [{label:'A',value:'a'}], allow_other: false,
+      }), '--json']);
+      if (!answered) throw new Error('Race was not exercised');
+    `], {
+      cwd,
+      env: makeQuestionCliEnv(cwd, { OMX_OPENCLAW: '1', OMX_QUESTION_TEST_RENDERER: 'noop' }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(() => { child.kill(); });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+    const [code] = await once(child, 'close');
+    assert.equal(code, 0);
+    assert.equal(JSON.parse(stdout).answers[0].answer.value, 'a');
+    assert.deepEqual(deliveries, []);
   });
 
   for (const phase of ['poll', 'error-commit'] as const) {
@@ -340,8 +545,9 @@ describe('omx question CLI', () => {
     assert.equal(payload.prompt.type, 'multi-answerable');
   });
 
-  it('bridges active autopilot deep-interview questions into waiting-for-user state until answered', async () => {
+  it('bridges active autopilot deep-interview questions into waiting-for-user state until answered', async (t) => {
     const cwd = await makeRepo();
+    const deliveries = await captureQuestionNotifications(t, cwd);
     const sessionDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q');
     const autopilotPath = join(sessionDir, 'autopilot-state.json');
     const stateWrite = spawnSync(process.execPath, [omxBin, 'state', 'write', '--input', JSON.stringify({
@@ -383,9 +589,11 @@ describe('omx question CLI', () => {
         OMX_NOTIFY_FALLBACK: '0',
         OMX_HOOK_DERIVED_SIGNALS: '0',
         OMX_QUESTION_TEST_RENDERER: 'noop',
+        OMX_OPENCLAW: '1',
       }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    t.after(() => { child.kill(); });
 
     let stdout = '';
     let stderr = '';
@@ -416,6 +624,9 @@ describe('omx question CLI', () => {
     assert.equal(waitingAutopilot.lifecycle_outcome, 'askuserQuestion');
     assert.equal(waitingAutopilot.state?.deep_interview_question?.status, 'waiting_for_user');
     assert.equal(waitingAutopilot.state?.deep_interview_question?.previous_phase, 'deep-interview');
+    const delivery = await waitForDelivery(deliveries, 1);
+    assert.equal(delivery.context.question, 'Which provenance rule?');
+    assert.equal(delivery.sessionId, 'sess-q');
 
     await markQuestionAnswered(recordPath, {
       kind: 'option',
@@ -431,6 +642,7 @@ describe('omx question CLI', () => {
     assert.equal(payload.ok, true);
     assert.equal(payload.answer.value, 'exact-page');
     assert.equal(payload.answers[0].answer.value, 'exact-page');
+    assert.equal(deliveries.length, 1);
 
     const finalAutopilot = JSON.parse(await readFile(autopilotPath, 'utf-8')) as {
       current_phase?: string;

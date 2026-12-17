@@ -580,6 +580,74 @@ describe('notify-fallback watcher', () => {
     }
   });
 
+  it('preserves rollout bookkeeping but only notifies idle for the latest successful leader completion', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-idle-'));
+    try {
+      const threadId = randomUUID();
+      const sessionId = 'test-idle-watcher-session';
+      const sessionDir = todaySessionDir(wd);
+      const stamp = new Date().toISOString();
+      const stateDir = join(wd, '.omx', 'state');
+      const hooksDir = join(wd, '.omx', 'hooks');
+      const pluginSink = join(wd, 'plugin.jsonl');
+      const transportSink = join(wd, 'transport.txt');
+      await mkdir(hooksDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
+        session_id: sessionId, native_session_id: threadId, cwd: wd,
+      }));
+      await writeFile(join(hooksDir, 'idle-counter.mjs'), `import { appendFileSync } from 'node:fs';
+export async function onHookEvent(event) {
+  if (event.event === 'session-idle') appendFileSync(${JSON.stringify(pluginSink)}, JSON.stringify(event) + '\\n');
+}`);
+      await mkdir(join(wd, '.codex'), { recursive: true });
+      await writeFile(join(wd, '.codex', '.omx-config.json'), JSON.stringify({
+        notifications: { enabled: true, verbosity: 'agent', custom_cli_command: {
+          enabled: true, events: ['session-idle'], instruction: '{{event}}',
+          command: `:; printf %s {{instruction}} >> '${transportSink}'`,
+        } },
+      }));
+      const rolloutPath = join(sessionDir, 'rollout-idle-veto.jsonl');
+      const event = (type: string, turn_id: string, fields = {}) => ({
+        timestamp: stamp, type: 'event_msg', payload: { type, turn_id, ...fields },
+      });
+      const complete = (turn: string, fields = {}) => event('task_complete', turn, {
+        last_agent_message: 'Same final summary', ...fields,
+      });
+      const lines = [
+        { timestamp: stamp, type: 'session_meta', payload: { id: threadId, cwd: wd } },
+        complete('superseded'),
+        event('task_started', 'latest'),
+        complete('latest'),
+        complete('failed', { last_agent_message: 'Different unsuccessful summary', error: { message: 'DO_NOT_PROPAGATE_ERROR' } }),
+      ];
+      await writeFile(rolloutPath, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+      const result = spawnSync(process.execPath, [
+        new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname,
+        '--once', '--cwd', wd,
+        '--notify-script', new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname,
+        '--poll-ms', '50',
+      ], {
+        encoding: 'utf-8',
+        env: buildCleanNotifyEnv({
+          HOME: wd, CODEX_HOME: join(wd, '.codex'), OMX_OPENCLAW: '1', OMX_OPENCLAW_COMMAND: '1',
+        }),
+        timeout: 20_000,
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const turns = await readJsonLines(join(wd, '.omx', 'logs', `turns-${stamp.slice(0, 10)}.jsonl`));
+      assert.deepEqual(turns.map((turn) => turn.turn_id), ['superseded', 'latest', 'failed']);
+      const events = await readJsonLines(pluginSink);
+      assert.equal(events.length, 1);
+      assert.equal(events[0].turn_id, 'latest');
+      assert.equal(await readFile(transportSink, 'utf-8'), 'session-idle');
+      assert.doesNotMatch(JSON.stringify([turns, events]), /DO_NOT_PROPAGATE_ERROR/);
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
   it('rotates notify-fallback logs when the size cap is exceeded', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-once-rotate-'));
     const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-home-'));

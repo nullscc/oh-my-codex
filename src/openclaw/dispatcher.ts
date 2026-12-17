@@ -12,6 +12,7 @@
  */
 
 import { requestJson } from "../notifications/http-client.js";
+import { notificationTraceIdForCommand, recordNotificationDecision, type NotificationDecisionTrace } from "../notifications/decision-trace.js";
 import { runProcessTreeWithTimeout } from "../runtime/process-tree.js";
 
 import type {
@@ -206,9 +207,11 @@ export async function wakeCommandGateway(
   gatewayName: string,
   gatewayConfig: OpenClawCommandGatewayConfig,
   variables: Record<string, string | undefined>,
+  trace?: NotificationDecisionTrace,
 ): Promise<OpenClawResult> {
   // Separate command gateway opt-in gate
   if (process.env.OMX_OPENCLAW_COMMAND !== "1") {
+    recordNotificationDecision(trace, 'skipped', 'command_disabled');
     return {
       gateway: gatewayName,
       success: false,
@@ -239,15 +242,22 @@ export async function wakeCommandGateway(
           return { command: parts[0] ?? "", args: parts.slice(1) };
         })();
     if (!commandParts.command) {
+      recordNotificationDecision(trace, 'result', 'gateway_failed');
       return { gateway: gatewayName, success: false, error: "Command is empty" };
     }
 
+    const env = { ...process.env };
+    // Never inherit a trace from an unrelated invocation.
+    const traceId = notificationTraceIdForCommand(trace);
+    if (traceId) env.OMX_NTFY_TRACE_ID = traceId;
+    else delete env.OMX_NTFY_TRACE_ID;
+    recordNotificationDecision(trace, 'handoff', 'command_gateway');
     const result = await runProcessTreeWithTimeout(
       commandParts.command,
       commandParts.args,
       {
         timeoutMs: timeout,
-        env: { ...process.env },
+        env,
         cleanupOnParentExit: true,
       },
     );
@@ -259,8 +269,10 @@ export async function wakeCommandGateway(
     if (result.signal) throw new Error(`Command killed by signal ${result.signal}`);
     if (result.status !== 0) throw new Error(`Command exited with code ${result.status}`);
 
+    recordNotificationDecision(trace, 'result', 'gateway_succeeded');
     return { gateway: gatewayName, success: true };
   } catch (error) {
+    recordNotificationDecision(trace, 'result', 'gateway_failed');
     return {
       gateway: gatewayName,
       success: false,

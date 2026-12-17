@@ -36,6 +36,7 @@ import {
   verifyManagedPaneTarget,
 } from './managed-tmux.js';
 import type { PromptMutationAuthorization, ResolvedPromptTurnContext } from '../../hooks/prompt-session-provenance.js';
+import type { TrackedWorkflowMode } from '../../state/workflow-transition.js';
 
 export const SKILL_ACTIVE_STATE_FILE = 'skill-active-state.json';
 export const DEEP_INTERVIEW_BLOCKED_APPROVAL_INPUTS = ['yes', 'y', 'proceed', 'continue', 'ok', 'sure', 'go ahead', 'next i should'];
@@ -217,14 +218,19 @@ function cloneSkillActiveState(state) {
   };
 }
 
-export async function syncSkillStateFromTurn(stateDir, payload, invocationSessionIdOverride = '', authorization: PromptMutationAuthorization | null = null) {
+export async function syncSkillStateFromTurn(
+  stateDir, payload, invocationSessionIdOverride = '', authorization: PromptMutationAuthorization | null = null,
+  terminalReplayModes?: ReadonlySet<TrackedWorkflowMode>,
+) {
   const lastMessage = safeString(payload['last-assistant-message'] || payload.last_assistant_message || '');
   const latestUserInput = latestUserInputFromPayload(payload);
   const invocationSessionId = invocationSessionIdOverride || resolveInvocationSessionId(payload);
   let skillState = await loadSkillActiveState(stateDir, invocationSessionId);
   let releaseReason = null;
 
-  if (!skillState) {
+  // Do not let inference from assistant prose revive a sealed primary, even
+  // if an older skill-active projection still labels that workflow active.
+  if (!skillState || terminalReplayModes?.has(skillState.skill)) {
     return { invocationSessionId, skillState: null, releaseReason };
   }
   if (authorization) {
@@ -240,6 +246,9 @@ export async function syncSkillStateFromTurn(stateDir, payload, invocationSessio
     }
   }
 
+  if (terminalReplayModes?.size && Array.isArray(skillState.active_skills)) {
+    skillState.active_skills = skillState.active_skills.filter((entry) => !terminalReplayModes.has(entry?.skill));
+  }
   const previousSkillState = cloneSkillActiveState(skillState);
   const previousPhase = normalizeSkillPhase(skillState.phase);
   const inferredPhase = inferSkillPhaseFromText(lastMessage, previousPhase);
@@ -280,6 +289,7 @@ export async function syncSkillStateFromTurn(stateDir, payload, invocationSessio
       sessionId: invocationSessionId,
       threadId: safeString(payload?.['thread-id'] || payload?.thread_id || ''),
       turnId: safeString(payload?.['turn-id'] || payload?.turn_id || ''),
+      terminalReplayModes,
     });
   }
 
@@ -634,7 +644,13 @@ export async function resolveNudgePaneTarget(stateDir: any, cwd = '', payload: a
     : await resolveManagedSessionPane(cwd, payload);
 }
 
-export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context = null, syncResult = null }: { cwd: string; stateDir: string; logsDir: string; payload: any; context?: ResolvedPromptTurnContext | null; syncResult?: any }) {
+export async function maybeAutoNudge({
+  cwd, stateDir, logsDir, payload, context = null, syncResult = null, terminalReplayModes, onContinuation,
+}: {
+  cwd: string; stateDir: string; logsDir: string; payload: any;
+  context?: ResolvedPromptTurnContext | null; syncResult?: any;
+  terminalReplayModes?: ReadonlySet<TrackedWorkflowMode>; onContinuation?: () => void;
+}) {
   const config = await loadAutoNudgeConfig();
   const effectiveResponse = resolveEffectiveAutoNudgeResponse(config.response);
   if (!config.enabled) return;
@@ -665,7 +681,7 @@ export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context 
   const { invocationSessionId, skillState, releaseReason } = syncResult
     || (context?.status === 'authorized'
       ? { invocationSessionId: context.authorization.targetSessionId, skillState: null, releaseReason: null }
-      : await syncSkillStateFromTurn(stateDir, payload));
+      : await syncSkillStateFromTurn(stateDir, payload, '', null, terminalReplayModes));
 
   try {
     const nudgeStatePath = await getScopedStatePath(stateDir, 'auto-nudge-state.json', invocationSessionId);
@@ -746,6 +762,7 @@ export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context 
 
     const isFallbackWatcherSource = sourceName === 'notify-fallback-watcher-stall';
     if (!isFallbackWatcherSource && config.stallMs > 0) {
+      onContinuation?.();
       nudgeState.pendingSignature = signature;
       nudgeState.pendingSince = new Date().toISOString();
       await mkdir(dirname(nudgeStatePath), { recursive: true }).catch(() => {});
@@ -819,6 +836,7 @@ export async function maybeAutoNudge({ cwd, stateDir, logsDir, payload, context 
         prompt: `${effectiveResponse} ${DEFAULT_MARKER}`,
         submitKeyPresses: 2,
         submitDelayMs: 100,
+        onSubmit: onContinuation,
       });
       if (!sendResult.ok) {
         throw new Error(sendResult.error || sendResult.reason);

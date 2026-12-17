@@ -128,7 +128,8 @@ import type {
   FullNotificationPayload,
   DispatchResult,
 } from "./types.js";
-import { getNotificationConfig, isEventEnabled, getVerbosity, shouldIncludeTmuxTail, getActiveProfileName } from "./config.js";
+import { getNotificationConfig, isEventEnabled, isEventAllowedByVerbosity, getVerbosity, shouldIncludeTmuxTail, getActiveProfileName } from "./config.js";
+import { recordNotificationDecision, startNotificationDecisionTrace, type NotificationDecisionTrace } from "./decision-trace.js";
 import {
   getSelectedOpenClawGatewayNames,
   isOpenClawSelectedInTempContract,
@@ -201,6 +202,7 @@ export async function shouldDispatchOpenClaw(
  */
 interface NotificationLifecycleOptions {
   persistScopedReceipts?: boolean;
+  notificationTrace?: NotificationDecisionTrace;
 }
 
 export async function notifyLifecycle(
@@ -209,9 +211,15 @@ export async function notifyLifecycle(
   profileName?: string,
   options: NotificationLifecycleOptions = {},
 ): Promise<DispatchResult | null> {
+  const trace = options.notificationTrace ?? startNotificationDecisionTrace(event, { sessionId: data.sessionId });
   try {
     const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
+      if (trace) {
+        recordNotificationDecision(trace, 'skipped', !config?.enabled
+          ? 'notifications_disabled'
+          : !isEventAllowedByVerbosity(getVerbosity(config), event) ? 'verbosity_gate' : 'event_or_transport_disabled');
+      }
       return null;
     }
 
@@ -276,6 +284,7 @@ export async function notifyLifecycle(
     payload.message = data.message || formatNotification(payload);
 
     if (!shouldSendLifecycleNotification(lifecycleStateDir, payload)) {
+      recordNotificationDecision(trace, 'skipped', 'lifecycle_deduplicated');
       return {
         event,
         anySuccess: true,
@@ -283,6 +292,7 @@ export async function notifyLifecycle(
       };
     }
 
+    recordNotificationDecision(trace, 'dispatch');
     const openClawEvent = toOpenClawEvent(event);
     let dispatchOpenClawLater: (() => Promise<void>) | null = null;
     if (openClawEvent !== null) {
@@ -305,19 +315,24 @@ export async function notifyLifecycle(
             tempContract,
             process.env,
           );
-          if (!openClawAllowed) return;
+          if (!openClawAllowed) {
+            recordNotificationDecision(trace, 'skipped', process.env.OMX_OPENCLAW === "1"
+              ? 'openclaw_excluded' : 'openclaw_disabled');
+            return;
+          }
 
           const { wakeOpenClaw } = await import("../openclaw/index.js");
           if (openClawEvent === "ask-user-question") {
             // ask-user-question must launch through the current foreground hook path
             // so downstream answer routing stays attached to the live session.
-            await wakeOpenClaw(openClawEvent, openClawContext);
+            await wakeOpenClaw(openClawEvent, openClawContext, trace);
             return;
           }
 
           // Other lifecycle hooks remain fire-and-forget to avoid delaying notification return.
-          void wakeOpenClaw(openClawEvent, openClawContext);
+          void wakeOpenClaw(openClawEvent, openClawContext, trace);
         } catch {
+          recordNotificationDecision(trace, 'skipped', 'openclaw_unavailable');
           // OpenClaw failures must never affect notification dispatch
         }
       };
@@ -373,6 +388,7 @@ export async function notifyLifecycle(
 
     return result;
   } catch (error) {
+    recordNotificationDecision(trace, 'skipped', 'lifecycle_error');
     console.error(
       "[notifications] Error:",
       error instanceof Error ? error.message : error,

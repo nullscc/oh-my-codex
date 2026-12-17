@@ -259,6 +259,13 @@ describe('notify-hook auto-nudge', () => {
       const codexHome = join(cwd, 'codex-home');
       const fakeBinDir = join(cwd, 'fake-bin');
       const tmuxLogPath = join(cwd, 'tmux.log');
+      const idleSink = join(cwd, 'idle.txt');
+      const hooksDir = join(omxDir, 'hooks');
+      await mkdir(hooksDir, { recursive: true });
+      await writeFile(join(hooksDir, 'idle.mjs'), `import { writeFileSync } from 'node:fs';
+export function onHookEvent(event) {
+  if (event.event === 'session-idle') writeFileSync(${JSON.stringify(idleSink)}, 'false idle');
+}`);
 
       await mkdir(logsDir, { recursive: true });
       await mkdir(stateDir, { recursive: true });
@@ -280,6 +287,7 @@ describe('notify-hook auto-nudge', () => {
         'last-assistant-message': 'I analyzed the code. Keep going and finish the focused cleanup.',
       });
       assert.equal(result.status, 0, `hook failed: ${result.stderr || result.stdout}`);
+      assert.equal(existsSync(idleSink), false, 'sent and deferred continuations must not dispatch idle');
 
       const tmuxLog = await readFile(tmuxLogPath, 'utf-8').catch(() => '');
       assert.doesNotMatch(tmuxLog, defaultAutoNudgePattern('%99'));
@@ -299,6 +307,13 @@ describe('notify-hook auto-nudge', () => {
       const codexHome = join(cwd, 'codex-home');
       const fakeBinDir = join(cwd, 'fake-bin');
       const tmuxLogPath = join(cwd, 'tmux.log');
+      const idleSink = join(cwd, 'idle.txt');
+      const hooksDir = join(omxDir, 'hooks');
+      await mkdir(hooksDir, { recursive: true });
+      await writeFile(join(hooksDir, 'idle.mjs'), `import { writeFileSync } from 'node:fs';
+export function onHookEvent(event) {
+  if (event.event === 'session-idle') writeFileSync(${JSON.stringify(idleSink)}, 'false idle');
+}`);
 
       await mkdir(logsDir, { recursive: true });
       await mkdir(stateDir, { recursive: true });
@@ -318,6 +333,7 @@ describe('notify-hook auto-nudge', () => {
         'last-assistant-message': 'I analyzed the code. Keep going and finish the focused cleanup.',
       });
       assert.equal(result.status, 0, `hook failed: ${result.stderr || result.stdout}`);
+      assert.equal(existsSync(idleSink), false, 'sent and deferred continuations must not dispatch idle');
 
       assert.ok(existsSync(tmuxLogPath), 'tmux should have been called');
       const tmuxLog = await readFile(tmuxLogPath, 'utf-8');

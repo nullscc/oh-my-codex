@@ -37,7 +37,26 @@ import {
   type ResolvedPromptTurnContext,
 } from '../hooks/prompt-session-provenance.js';
 import { readTeamModeConfig } from '../config/team-mode.js';
+import {
+  compatibilityRunOutcomeFromTerminalLifecycleOutcome,
+  isTerminalRunOutcome,
+  normalizeRunOutcome,
+  normalizeTerminalLifecycleOutcome,
+  type TerminalRunOutcome,
+} from '../runtime/run-outcome.js';
+import { isTrackedWorkflowMode, TRACKED_WORKFLOW_MODES, type TrackedWorkflowMode } from '../state/workflow-transition.js';
+import {
+  recordNotificationDecision,
+  startNotificationDecisionTrace,
+  type NotificationTraceReason,
+} from '../notifications/decision-trace.js';
 
+import {
+  isLeaderIdleCandidate,
+  isLeaderQuiescent,
+  observedNewerLeaderTurn,
+} from './notify-hook/session-idle.js';
+import { readSubagentTrackingStateStrict, recordNotifyTurnForSession } from '../subagents/tracker.js';
 import { safeString, asNumber } from './notify-hook/utils.js';
 import {
   getSessionTokenUsage,
@@ -68,7 +87,7 @@ import {
   isDeepInterviewInputLockActive,
   syncSkillStateFromTurn,
 } from './notify-hook/auto-nudge.js';
-import { isManagedOmxSessionAtPromptContext } from './notify-hook/managed-tmux.js';
+import { isManagedOmxSessionAtPromptContext, probeActualTmuxInstanceEvidence, tmuxEvidenceBindsCandidate } from './notify-hook/managed-tmux.js';
 import { logNotifyHookEvent } from './notify-hook/log.js';
 import { sendPaneInput } from './notify-hook/team-tmux-guard.js';
 import {
@@ -291,67 +310,69 @@ function classifyIdleNotificationPhase(message: unknown): 'idle' | 'progress' | 
 
 
 
-function looksLikeAutopilotTerminalHandoff(text: string): boolean {
-  return /\bAutopilot complete\b/i.test(text)
-    || /\btask_complete\b/i.test(text)
-    || /\bautopilot\b[\s\S]{0,120}\b(?:complete|completed|finished)\b/i.test(text);
-}
+function hasExplicitTerminalModeOutcome(state: Record<string, unknown>): boolean {
+  if (state.active !== false) return false;
 
-function isTerminalModeStateObject(value: unknown, mode: string): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const state = value as Record<string, unknown>;
-  if (safeString(state.mode).trim() !== mode) return false;
-  if (state.active === true) return false;
-  const phase = safeString(state.current_phase || state.currentPhase).trim().toLowerCase().replace(/_/g, '-');
-  if (['complete', 'completed', 'failed', 'cancelled', 'canceled', 'stopped', 'user-stopped'].includes(phase)) return true;
-  const outcome = safeString(state.run_outcome || state.outcome || state.lifecycle_outcome || state.terminal_outcome).trim().toLowerCase();
-  return ['finish', 'finished', 'complete', 'completed', 'failed', 'cancelled', 'canceled'].includes(outcome)
-    || safeString(state.completed_at || state.completedAt).trim() !== '';
-}
-
-function terminalStateMatchesNotifyTurn(state: Record<string, unknown>, payload: Record<string, unknown>): boolean {
-  const payloadTurnId = safeString(payload['turn-id'] || payload.turn_id || '').trim();
-  const stateTurnId = safeString(state.turn_id || state.turnId || '').trim();
-  const payloadThreadId = safeString(payload['thread-id'] || payload.thread_id || '').trim();
-  const stateThreadId = safeString(state.thread_id || state.threadId || '').trim();
-
-  if (payloadTurnId || stateTurnId) {
-    if (!payloadTurnId || !stateTurnId || payloadTurnId !== stateTurnId) return false;
-    return !payloadThreadId || !stateThreadId || payloadThreadId === stateThreadId;
+  const outcomes = new Set<TerminalRunOutcome>();
+  for (const field of ['run_outcome', 'outcome'] as const) {
+    if (state[field] === undefined) continue;
+    const outcome = normalizeRunOutcome(state[field]).outcome;
+    if (!outcome || !isTerminalRunOutcome(outcome)) return false;
+    outcomes.add(outcome);
   }
-
-  return Boolean(payloadThreadId && stateThreadId && payloadThreadId === stateThreadId);
+  for (const field of ['lifecycle_outcome', 'terminal_outcome'] as const) {
+    if (state[field] === undefined) continue;
+    const outcome = normalizeTerminalLifecycleOutcome(state[field]).outcome;
+    if (!outcome) return false;
+    outcomes.add(compatibilityRunOutcomeFromTerminalLifecycleOutcome(outcome));
+  }
+  const phase = safeString(state.current_phase || state.currentPhase).trim().toLowerCase().replace(/_/g, '-');
+  const phaseOutcome = normalizeTerminalLifecycleOutcome(phase).outcome;
+  if (phaseOutcome) outcomes.add(compatibilityRunOutcomeFromTerminalLifecycleOutcome(phaseOutcome));
+  else if (['stopped', 'user-stopped'].includes(phase)) outcomes.add('cancelled');
+  return outcomes.size === 1
+    || (outcomes.size === 0 && Number.isFinite(Date.parse(safeString(state.completed_at || state.completedAt))));
 }
 
-async function hasTerminalAutopilotStateForNotifyTurn(
-  stateDir: string,
-  sessionId: string,
-  payload: Record<string, unknown>,
-): Promise<boolean> {
-  const state = await readScopedJsonIfExists(
-    stateDir,
-    'autopilot-state.json',
-    sessionId || undefined,
-    null,
-    { includeRootFallback: true },
-  );
-  return isTerminalModeStateObject(state, 'autopilot')
-    && terminalStateMatchesNotifyTurn(state as Record<string, unknown>, payload);
-}
+async function readNotifyTerminalReplayModes(
+  input: Pick<NotifySkillActivationInput, 'stateDir' | 'sessionId' | 'threadId' | 'turnId' | 'payload'>,
+  allowedOwners?: readonly string[],
+): Promise<ReadonlySet<TrackedWorkflowMode>> {
+  const terminalModes = new Set<TrackedWorkflowMode>();
+  const { payload, stateDir } = input;
+  if (!isTurnCompletePayload(payload) && !isNotifyFallbackTaskCompletePayload(payload)) return terminalModes;
 
-async function shouldSuppressAutopilotTerminalReplayActivation(
-  stateDir: string,
-  payload: Record<string, unknown>,
-  isAutopilotActivation: boolean,
-  sessionId: string,
-): Promise<boolean> {
-  if (!isTurnCompletePayload(payload) && !isNotifyFallbackTaskCompletePayload(payload)) return false;
-  if (!isAutopilotActivation) return false;
+  const sessionId = normalizeSessionId(input.sessionId);
+  const threadId = safeString(payload['thread-id'] || payload.thread_id || '').trim();
+  const turnId = safeString(payload['turn-id'] || payload.turn_id || '').trim();
+  if (!sessionId || !threadId || !turnId
+    || (input.threadId !== undefined && input.threadId.trim() !== threadId)
+    || (input.turnId !== undefined && input.turnId.trim() !== turnId)) return terminalModes;
+  const owners = allowedOwners ?? [threadId];
 
-  const lastAssistantMessage = safeString(payload['last-assistant-message'] || payload.last_assistant_message || '');
-  if (!looksLikeAutopilotTerminalHandoff(lastAssistantMessage) && !isNotifyFallbackTaskCompletePayload(payload)) return false;
-
-  return hasTerminalAutopilotStateForNotifyTurn(stateDir, sessionId, payload);
+  // Read the selected session only. A compatibility copy in the shared root
+  // does not prove that this session/turn already closed. The selected
+  // directory binds legacy records that omit the duplicate session_id.
+  const states = await Promise.all(TRACKED_WORKFLOW_MODES.map(async (mode) => {
+    try {
+      const state: unknown = JSON.parse(await readFile(join(stateDir, 'sessions', sessionId, `${mode}-state.json`), 'utf8'));
+      if (!state || typeof state !== 'object' || Array.isArray(state)) return null;
+      const detail = state as Record<string, unknown>;
+      if (detail.mode !== mode
+        || (detail.session_id !== undefined && detail.session_id !== sessionId)
+        || safeString(detail.thread_id || detail.threadId).trim() !== threadId
+        || safeString(detail.turn_id || detail.turnId).trim() !== turnId
+        || (detail.owner_codex_session_id !== undefined
+          && !owners.includes(safeString(detail.owner_codex_session_id).trim()))) return null;
+      return hasExplicitTerminalModeOutcome(detail) ? mode : null;
+    } catch {
+      return null;
+    }
+  }));
+  for (const mode of states) {
+    if (mode) terminalModes.add(mode);
+  }
+  return terminalModes;
 }
 
 export interface NotifySkillActivationInput {
@@ -366,6 +387,7 @@ export interface NotifySkillActivationInput {
 }
 
 export interface NotifySkillActivationDependencies {
+  readonly terminalReplayModes?: ReadonlySet<TrackedWorkflowMode>;
   readonly classifyKeywordInput?: (text: string) => KeywordInputClassification;
   readonly recordSkillActivation?: (input: RecordSkillActivationInput) => Promise<SkillActiveState | null>;
 }
@@ -406,7 +428,8 @@ async function logNotifySkillActivationFailure(
 
 /**
  * Records prompt skill activation using one shared input classification for the
- * terminal-replay check and the state writer.
+ * terminal-replay check and the state writer. A completion replay cannot
+ * reseed a closed primary or promote its previously deferred secondary.
  */
 export async function recordNotifySkillActivation(
   input: NotifySkillActivationInput,
@@ -417,13 +440,16 @@ export async function recordNotifySkillActivation(
   const runtimeMatches = teamEnabled
     ? classification.matches
     : classification.matches.filter((match) => match.skill !== 'team');
-  const terminalAutopilotReplay = await shouldSuppressAutopilotTerminalReplayActivation(
-    input.stateDir,
-    input.payload,
-    runtimeMatches.some((match) => match.skill === 'autopilot'),
-    input.sessionId || '',
-  );
-  if (terminalAutopilotReplay && runtimeMatches[0]?.skill === 'autopilot') return null;
+  const terminalReplayModes = dependencies.terminalReplayModes ?? await readNotifyTerminalReplayModes(input);
+  const primaryMatch = runtimeMatches[0]?.skill;
+  // For mixed explicit workflows, the writer first resolves which candidate
+  // really won; the first textual match may have been deferred.
+  const hasCompetingWorkflows = classification.explicitMatches.filter(
+    (match) => isTrackedWorkflowMode(match.skill) && (teamEnabled || match.skill !== 'team'),
+  ).length > 1;
+  if (primaryMatch && isTrackedWorkflowMode(primaryMatch) && terminalReplayModes.has(primaryMatch)
+    && !hasCompetingWorkflows && !classification.removedMatches.length
+    && !runtimeMatches.some((match) => match.skill === 'cancel')) return null;
 
   return (dependencies.recordSkillActivation ?? recordSkillActivation)({
     stateDir: input.stateDir,
@@ -434,7 +460,8 @@ export async function recordNotifySkillActivation(
     turnId: input.turnId,
     nowIso: input.nowIso,
     classification,
-    allowSecondaryAutopilot: !terminalAutopilotReplay,
+    allowSecondaryAutopilot: !terminalReplayModes.has('autopilot'),
+    terminalReplayModes,
   });
 }
 
@@ -481,6 +508,7 @@ interface LeaderNotifyWriteDecision {
   readonly context: ResolvedPromptTurnContext;
   readonly pointerContext: SessionPointerContext;
   readonly scope?: NotifyStateScope;
+  readonly nativeLeaderId?: string;
 }
 
 async function preflightLeaderNotifyTarget(
@@ -541,6 +569,10 @@ async function resolveLeaderNotifyWriteDecision(
   return {
     context: preflightedContext,
     pointerContext,
+    nativeLeaderId: selectedPointer.status === 'usable'
+      && selectedPointer.state?.session_id === preflightedContext.authorization.targetSessionId
+      ? normalizeSessionId(selectedPointer.state?.native_session_id)
+      : undefined,
     scope: {
       targetSessionId: preflightedContext.authorization.targetSessionId,
       ownerCodexSessionId: preflightedContext.authorization.ownerCodexSessionId,
@@ -636,6 +668,13 @@ async function main() {
   const latestUserInput = safeString(inputMessages.length > 0 ? inputMessages[inputMessages.length - 1] : '');
   const isTurnComplete = isTurnCompletePayload(payload);
   const isNotifyFallbackTaskComplete = isNotifyFallbackTaskCompletePayload(payload);
+  const notifySource = safeString(payload.source).trim();
+  const payloadTurnId = safeString(payload['turn-id'] || payload.turn_id || '').trim();
+  const idleTrace = isTurnComplete ? startNotificationDecisionTrace('session-idle', {
+    sessionId: payloadSessionId,
+    turnId: payloadTurnId,
+  }) : undefined;
+  const skipIdle = (reason: NotificationTraceReason) => recordNotificationDecision(idleTrace, 'skipped', reason);
 
   // Team worker detection is authorized only by a syntactically valid internal identity.
   // Public OMX_TEAM_WORKER is a display alias and must never authorize worker or leader writes.
@@ -647,6 +686,7 @@ async function main() {
   if (hasTeamWorkerDeclaration && (!parsedInternalTeamWorker
     || (rawPublicTeamWorker !== '' && !parsedPublicTeamWorker)
     || (parsedPublicTeamWorker && parsedPublicTeamWorker.workerName !== parsedInternalTeamWorker.workerName))) {
+    skipIdle('worker_scope_unverified');
     return;
   }
   const parsedTeamWorker = parsedInternalTeamWorker;
@@ -656,7 +696,10 @@ async function main() {
     ? await resolveTeamStateDirForWorker(cwd, parsedTeamWorker)
     : null;
   const workerStateRootResolved = !isTeamWorker || !!resolvedWorkerStateDir;
-  if (isTeamWorker && !workerStateRootResolved) return;
+  if (isTeamWorker && !workerStateRootResolved) {
+    skipIdle('worker_scope_unverified');
+    return;
+  }
   const stateDir = resolvedWorkerStateDir || getBaseStateDir(cwd);
   const logsDir = join(cwd, '.omx', 'logs');
   const omxDir = join(cwd, '.omx');
@@ -664,13 +707,17 @@ async function main() {
     ? null
     : await resolveLeaderNotifyWriteDecision(cwd, stateDir, rawPayloadSessionId);
   if (!isTeamWorker && leaderWriteDecision?.context.status === 'rejected') {
+    skipIdle('session_scope_rejected');
     await appendPromptSessionProvenanceRejection(
       leaderWriteDecision.pointerContext,
       leaderWriteDecision.context.diagnostic,
     ).catch(() => {});
     return;
   }
-  if (!isTeamWorker && leaderWriteDecision?.context.status === 'suppressed-target-child') return;
+  if (!isTeamWorker && leaderWriteDecision?.context.status === 'suppressed-target-child') {
+    skipIdle('child_turn');
+    return;
+  }
   const leaderAuthorization = leaderWriteDecision?.context.status === 'authorized'
     ? leaderWriteDecision.context.authorization
     : null;
@@ -679,6 +726,7 @@ async function main() {
     ? ''
     : leaderWriteDecision?.scope?.targetSessionId || '';
   const getEffectiveSessionId = () => currentOmxSessionId || payloadSessionId;
+  if (idleTrace && currentOmxSessionId) idleTrace.sessionId = currentOmxSessionId;
 
   // Ensure directories exist
   await mkdir(logsDir, { recursive: true }).catch(() => {});
@@ -710,6 +758,7 @@ async function main() {
         );
         dedupeState.recent_turns = pruneRecentTurns(dedupeState.recent_turns, now);
         if (dedupeState.recent_turns[key]) {
+          skipIdle('duplicate_turn');
           process.exit(0);
         }
         dedupeState.recent_turns[key] = now;
@@ -722,25 +771,43 @@ async function main() {
     }
   }
 
-  // 0.5. Track leader + native subagent thread activity (lead session only)
-  if (!isTeamWorker && canWriteLeaderScopedState) {
+  // Classify before this completion can supply the tracker's first leader observation.
+  const idleType = safeString(payload.type).trim().toLowerCase();
+  let idleCandidate;
+  let idleCandidateSkip: NotificationTraceReason = 'session_scope_missing';
+  if (isTeamWorker) idleCandidateSkip = 'team_worker';
+  else if (payload.omx_idle_veto === true) idleCandidateSkip = 'completion_vetoed';
+  else if (idleType !== 'agent-turn-complete' && idleType !== 'turn-complete') {
+    idleCandidateSkip = 'completion_type_not_eligible';
+  } else if (leaderWriteDecision?.scope) {
+    const candidate = {
+      sessionId: getEffectiveSessionId(),
+      nativeLeaderId: leaderWriteDecision.nativeLeaderId,
+      threadId: payloadThreadId.trim(),
+      turnId: payloadTurnId,
+      source: notifySource,
+      rolloutCompletion: isNotifyFallbackTaskComplete,
+    };
+    const tracking = await readSubagentTrackingStateStrict(cwd).catch(() => null);
+    if (notifySource && !isNotifyFallbackTaskComplete) idleCandidateSkip = 'completion_source_not_eligible';
+    else if (!tracking?.ok) idleCandidateSkip = 'tracking_unavailable';
+    else if (!isLeaderIdleCandidate(candidate, tracking.state)) idleCandidateSkip = 'not_leader_turn';
+    else if (observedNewerLeaderTurn(candidate, tracking.state)) idleCandidateSkip = 'superseded_turn';
+    else idleCandidate = candidate;
+  }
+
+  // 0.5. Observe trusted turn completion. The tracker owns ordered updates and
+  // must not bootstrap a similarly named child from this payload.
+  if (canWriteLeaderScopedState && isTurnComplete && (!notifySource || isNotifyFallbackTaskComplete)) {
     try {
-      const threadId = safeString(payload['thread-id'] || payload.thread_id || '');
-      const turnId = safeString(payload['turn-id'] || payload.turn_id || '');
-      if (getEffectiveSessionId() && threadId) {
-        const { recordSubagentTurnForSession } = await import('../subagents/tracker.js');
-        await recordSubagentTurnForSession(cwd, {
+      if (getEffectiveSessionId() && payloadThreadId.trim()) {
+        await recordNotifyTurnForSession(cwd, {
           sessionId: getEffectiveSessionId(),
-          threadId,
-          ...(turnId ? { turnId } : {}),
-          timestamp: new Date().toISOString(),
+          threadId: payloadThreadId.trim(),
+          turnId: safeString(payload['turn-id'] || payload.turn_id || '').trim() || undefined,
           mode: safeString(payload.mode || ''),
-          ...(isNotifyFallbackTaskComplete
-            ? {
-                completed: true,
-                completionSource: 'notify-fallback-watcher',
-              }
-            : {}),
+          nativeLeaderId: leaderWriteDecision?.nativeLeaderId,
+          rolloutCompletion: isNotifyFallbackTaskComplete,
         });
       }
     } catch {
@@ -944,19 +1011,26 @@ async function main() {
   }
 
   let skillSyncResult: Awaited<ReturnType<typeof syncSkillStateFromTurn>> | null = null;
+  let terminalReplayModes: ReadonlySet<TrackedWorkflowMode> | undefined;
 
   // 4.45. Skill activation tracking: update skill-active-state.json before any nudge logic.
   if (isTeamWorker || canWriteLeaderScopedState) {
+    const activationInput = {
+      stateDir,
+      sourceCwd: cwd,
+      text: latestUserInput,
+      sessionId: getEffectiveSessionId(),
+      threadId: payloadThreadId,
+      turnId: payloadTurnId,
+      payload,
+    };
+    terminalReplayModes = await readNotifyTerminalReplayModes(
+      activationInput,
+      leaderAuthorization?.allowedOwnerCodexSessionIds,
+    );
     if (latestUserInput) {
-      await recordNotifySkillActivationNonFatal({
-        stateDir,
-        sourceCwd: cwd,
-        text: latestUserInput,
-        sessionId: getEffectiveSessionId(),
-        threadId: payloadThreadId,
-        turnId: safeString(payload['turn-id'] || payload.turn_id || ''),
-        payload,
-      }, logsDir, {
+      await recordNotifySkillActivationNonFatal(activationInput, logsDir, {
+        terminalReplayModes,
         recordSkillActivation: async (input) => recordSkillActivation({
           ...input,
           ...(!isTeamWorker && leaderWriteDecision ? {
@@ -974,6 +1048,7 @@ async function main() {
         payload,
         !isTeamWorker && leaderAuthorization ? leaderAuthorization.targetSessionId : '',
         !isTeamWorker ? leaderAuthorization : null,
+        terminalReplayModes,
       );
     } catch {
       // Non-fatal: lifecycle sync should not block the hook
@@ -1004,11 +1079,24 @@ async function main() {
     }
   }
 
+  let continued = false;
+  const markContinuation = () => { continued = true; };
+  const unboundTeamInputPanes = new Set<string>();
+  const markOwnedTeamInput = (ownerSessionId: string, paneId: string) => {
+    if (ownerSessionId && (ownerSessionId === getEffectiveSessionId() || ownerSessionId === leaderWriteDecision?.nativeLeaderId)) {
+      markContinuation();
+    } else if (!ownerSessionId && paneId) {
+      // Legacy config-only Teams have no session ID; require the same managed
+      // leader pane, rather than attributing another Team's activity to us.
+      unboundTeamInputPanes.add(paneId);
+    }
+  };
+
   // 5. Optional tmux prompt injection workaround (non-fatal, opt-in)
   // Skip for team workers - only the lead should inject prompts
   if (!isTeamWorker && canWriteLeaderScopedState) {
     try {
-      await handleTmuxInjection({ payload, cwd, stateDir, logsDir, context: leaderWriteDecision!.context });
+      await handleTmuxInjection({ payload, cwd, stateDir, logsDir, context: leaderWriteDecision!.context, onContinuation: markContinuation });
     } catch {
       // Non-critical
     }
@@ -1017,7 +1105,7 @@ async function main() {
   // 5.5. Opportunistic team dispatch drain (leader session only).
   if (!isTeamWorker && canWriteLeaderScopedState) {
     try {
-      await drainPendingTeamDispatch({ cwd, stateDir, logsDir, maxPerTick: 5 } as any);
+      await drainPendingTeamDispatch({ cwd, stateDir, logsDir, maxPerTick: 5, onLeaderInput: markOwnedTeamInput });
     } catch {
       // Non-critical
     }
@@ -1026,7 +1114,7 @@ async function main() {
   // 6. Team leader nudge (lead session only): remind the leader to check teammate/mailbox state.
   if (!isTeamWorker && canWriteLeaderScopedState && !deepInterviewStateActive) {
     try {
-      await maybeNudgeTeamLeader({ cwd, stateDir, logsDir, preComputedLeaderStale });
+      await maybeNudgeTeamLeader({ cwd, stateDir, logsDir, preComputedLeaderStale, onLeaderInput: markOwnedTeamInput });
     } catch {
       // Non-critical
     }
@@ -1034,75 +1122,6 @@ async function main() {
 
   // 7. Dispatch native turn-complete hook event (best effort, post-dedupe)
   await dispatchTurnCompleteHookEvents(payload, cwd, payloadSessionId, getEffectiveSessionId());
-
-  // 8. Dispatch session-idle lifecycle notification (lead session only, best effort)
-  if (!isTeamWorker) {
-    try {
-      const { notifyLifecycle } = await import('../notifications/index.js');
-      const {
-        shouldSendIdleNotification,
-        recordIdleNotificationSent,
-        shouldSendSessionIdleHookEvent,
-        recordSessionIdleHookEventSent,
-      } = await import('../notifications/idle-cooldown.js');
-      const idleFingerprint = buildIdleNotificationFingerprint(payload);
-      const notifySessionId = getEffectiveSessionId();
-
-      const shouldNotifyLifecycle = notifySessionId && (
-        !canWriteLeaderScopedState
-        || shouldSendIdleNotification(stateDir, notifySessionId, idleFingerprint)
-      );
-      const shouldDispatchSessionIdleHookEvent = canWriteLeaderScopedState
-        && notifySessionId
-        && shouldSendSessionIdleHookEvent(stateDir, notifySessionId, idleFingerprint);
-
-      if (shouldNotifyLifecycle || shouldDispatchSessionIdleHookEvent) {
-        if (shouldNotifyLifecycle) {
-          const idleResult = await notifyLifecycle('session-idle', {
-            sessionId: notifySessionId,
-            projectPath: cwd,
-          }, undefined, {
-            persistScopedReceipts: canWriteLeaderScopedState,
-          });
-          if (canWriteLeaderScopedState && idleResult && idleResult.anySuccess) {
-            recordIdleNotificationSent(stateDir, notifySessionId, idleFingerprint);
-          }
-        }
-
-        if (shouldDispatchSessionIdleHookEvent) {
-          try {
-            const { buildNativeHookEvent } = await import('../hooks/extensibility/events.js');
-            const { dispatchHookEvent } = await import('../hooks/extensibility/dispatcher.js');
-            const event = buildNativeHookEvent('session-idle', {
-              ...buildOperationalContext({
-                cwd,
-                normalizedEvent: 'blocked',
-                sessionId: notifySessionId,
-                status: 'blocked',
-                extra: {
-                  project_path: cwd,
-                  reason: 'post_turn_idle_notification',
-                },
-              }),
-            }, {
-              session_id: notifySessionId,
-              thread_id: safeString(payload['thread-id'] || payload.thread_id || ''),
-              turn_id: safeString(payload['turn-id'] || payload.turn_id || ''),
-              mode: safeString(payload.mode || ''),
-            });
-            const hookDispatchResult = await dispatchHookEvent(event, { cwd });
-            if (hookDispatchResult.results.some((result) => result.ok)) {
-              recordSessionIdleHookEventSent(stateDir, notifySessionId, idleFingerprint);
-            }
-          } catch {
-            // Non-fatal
-          }
-        }
-      }
-    } catch {
-      // Non-fatal: notification module may not be built or config may not exist
-    }
-  }
 
   // 9. Auto-nudge: detect Codex stall patterns and automatically send a continuation prompt.
   //    Works for both leader and worker contexts.
@@ -1115,6 +1134,8 @@ async function main() {
         payload,
         context: isTeamWorker ? null : leaderWriteDecision!.context,
         syncResult: skillSyncResult,
+        terminalReplayModes,
+        onContinuation: markContinuation,
       });
     } catch {
       // Non-critical
@@ -1174,6 +1195,7 @@ async function main() {
               prompt: csText,
               submitKeyPresses: 2,
               submitDelayMs: 100,
+              onSubmit: markContinuation,
             });
             if (!sendResult.ok) {
               throw new Error(sendResult.error || sendResult.reason || 'send_failed');
@@ -1191,6 +1213,86 @@ async function main() {
       }
     } catch {
       // Non-critical: code-simplifier module may not be built yet
+    }
+  }
+  if (idleCandidate && !continued && leaderWriteDecision) {
+    for (const paneId of unboundTeamInputPanes) {
+      // For idle accounting only: the pane can carry the canonical OMX
+      // session ID while a legacy host callback resolves to its native ID.
+      const pane = await probeActualTmuxInstanceEvidence(paneId).catch(() => null);
+      if (pane && (tmuxEvidenceBindsCandidate(pane, idleCandidate.sessionId)
+        || (leaderWriteDecision.nativeLeaderId && tmuxEvidenceBindsCandidate(pane, leaderWriteDecision.nativeLeaderId)))) {
+        markContinuation();
+        break;
+      }
+    }
+  }
+
+  // Only report idle after all OMX follow-up producers have run.
+  if (!idleCandidate) skipIdle(idleCandidateSkip);
+  else if (continued) skipIdle('continuation_scheduled');
+  if (idleCandidate && !continued && leaderWriteDecision?.scope && await isLeaderQuiescent({
+    cwd, stateDir, scope: leaderWriteDecision.scope, candidate: idleCandidate,
+  }, skipIdle)) {
+    try {
+      const { notifyLifecycle } = await import('../notifications/index.js');
+      const {
+        shouldSendIdleNotification,
+        recordIdleNotificationSent,
+        shouldSendSessionIdleHookEvent,
+        recordSessionIdleHookEventSent,
+      } = await import('../notifications/idle-cooldown.js');
+      const idleFingerprint = buildIdleNotificationFingerprint(payload);
+      const notifySessionId = getEffectiveSessionId();
+
+      const shouldNotifyLifecycle = shouldSendIdleNotification(stateDir, notifySessionId, idleFingerprint);
+      const shouldDispatchSessionIdleHookEvent = shouldSendSessionIdleHookEvent(stateDir, notifySessionId, idleFingerprint);
+      if (!shouldNotifyLifecycle) skipIdle('idle_cooldown_or_duplicate');
+
+      if (shouldNotifyLifecycle || shouldDispatchSessionIdleHookEvent) {
+        if (shouldNotifyLifecycle) {
+          const idleResult = await notifyLifecycle('session-idle', {
+            sessionId: notifySessionId,
+            projectPath: cwd,
+          }, undefined, { notificationTrace: idleTrace });
+          if (idleResult?.anySuccess) {
+            recordIdleNotificationSent(stateDir, notifySessionId, idleFingerprint);
+          }
+        }
+
+        if (shouldDispatchSessionIdleHookEvent) {
+          try {
+            const { buildNativeHookEvent } = await import('../hooks/extensibility/events.js');
+            const { dispatchHookEvent } = await import('../hooks/extensibility/dispatcher.js');
+            const event = buildNativeHookEvent('session-idle', {
+              ...buildOperationalContext({
+                cwd,
+                normalizedEvent: 'blocked',
+                sessionId: notifySessionId,
+                status: 'blocked',
+                extra: {
+                  project_path: cwd,
+                  reason: 'post_turn_idle_notification',
+                },
+              }),
+            }, {
+              session_id: notifySessionId,
+              thread_id: safeString(payload['thread-id'] || payload.thread_id || ''),
+              turn_id: safeString(payload['turn-id'] || payload.turn_id || ''),
+              mode: safeString(payload.mode || ''),
+            });
+            const hookDispatchResult = await dispatchHookEvent(event, { cwd });
+            if (hookDispatchResult.results.some((result) => result.ok)) {
+              recordSessionIdleHookEventSent(stateDir, notifySessionId, idleFingerprint);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+    } catch {
+      skipIdle('lifecycle_unavailable');
+      // Non-fatal: notification module may not be built or config may not exist
     }
   }
 }

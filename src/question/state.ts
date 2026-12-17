@@ -417,6 +417,33 @@ function validateSubmittedAnswersAgainstSchema(record: QuestionRecord, answers: 
   }
 }
 
+/** Read exact-session question evidence without hiding unknown record state. */
+export async function hasOpenQuestionForIdle(cwd: string, sessionId: string): Promise<boolean> {
+  const dir = getQuestionStateDir(cwd, sessionId);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.name.endsWith('.json')) continue;
+    if (!entry.isFile()) throw new Error('Invalid session question entry');
+    const record = JSON.parse(await readFile(join(dir, entry.name), 'utf-8')) as QuestionRecord | null;
+    if (!record || record.kind !== 'omx.question/v1' || record.session_id !== sessionId
+      || typeof record.question_id !== 'string' || !isValidQuestionId(record.question_id)
+      || entry.name !== `${record.question_id}.json` || typeof record.question !== 'string' || !record.question.trim()
+      || typeof record.created_at !== 'string' || !Number.isFinite(Date.parse(record.created_at))
+      || typeof record.updated_at !== 'string' || !Number.isFinite(Date.parse(record.updated_at))) {
+      throw new Error('Invalid session question record');
+    }
+    if (record.status === 'pending' || record.status === 'prompting') return true;
+    if (!isTerminalQuestionStatus(record.status)) throw new Error('Unknown question status');
+  }
+  return false;
+}
+
 export async function listQuestionRecords(
   cwd: string,
   options: { sessionId?: string; status?: QuestionStatus | 'open'; limit?: number } = {},

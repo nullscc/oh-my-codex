@@ -750,7 +750,7 @@ function buildJoinedCapturePaneArgv(paneTarget, tailLines = 80) {
 const INJECT_VERIFY_DELAY_MS = 250;
 const INJECT_VERIFY_ROUNDS = 3;
 
-async function injectDispatchRequest(request, config, cwd, stateDir) {
+async function injectDispatchRequest(request, config, cwd, stateDir, onLeaderInput?: (ownerSessionId: string, paneId: string) => void) {
   const dispatchTarget = resolveDispatchTarget(request, config);
   if (dispatchTarget.failure) {
     if (dispatchTarget.failure !== 'exact_pane_mismatch' && dispatchTarget.failure !== 'invalid_explicit_pane') {
@@ -789,6 +789,7 @@ async function injectDispatchRequest(request, config, cwd, stateDir) {
     return { ok: false, reason: 'missing_tmux_target' };
   }
   const leaderTargeted = request.to_worker === 'leader-fixed';
+  const ownerSessionId = safeString(config?.leader?.session_id || config?.leader_session_id).trim();
   let resolution;
   if (dispatchTarget.exactPaneId) {
     resolution = {
@@ -809,6 +810,9 @@ async function injectDispatchRequest(request, config, cwd, stateDir) {
   }
 
   const exactPaneId = dispatchTarget.exactPaneId || normalizeExactPaneId(resolution.paneTarget);
+  const observeLeaderInput = () => {
+    if (leaderTargeted) onLeaderInput?.(ownerSessionId, exactPaneId);
+  };
   const exactPaneFailure = (paneProof, tmuxInjectionAttempted) => ({
     ok: false,
     reason: paneProof.reason,
@@ -887,6 +891,7 @@ async function injectDispatchRequest(request, config, cwd, stateDir) {
     submitKey: 'Enter',
     typePrompt: shouldTypePrompt,
     queueFirstSubmit: leaderTargeted,
+    onSubmit: observeLeaderInput,
   });
   if (!sendResult.ok) {
     return {
@@ -948,6 +953,7 @@ async function injectDispatchRequest(request, config, cwd, stateDir) {
             submitKeyPresses,
             submitKey: 'Enter',
             typePrompt: false,
+            onSubmit: observeLeaderInput,
           });
           if (!retrySend.ok && retrySend.reason === EXACT_PANE_UNAVAILABLE_REASON) {
             return exactPaneFailure({ reason: retrySend.reason, proof: retrySend.exactPaneProof }, true);
@@ -1005,6 +1011,7 @@ async function injectDispatchRequest(request, config, cwd, stateDir) {
       submitKey: 'Enter',
       typePrompt: false,
       queueFirstSubmit: leaderTargeted,
+      onSubmit: observeLeaderInput,
     });
     if (!retrySend.ok && retrySend.reason === EXACT_PANE_UNAVAILABLE_REASON) {
       return exactPaneFailure({ reason: retrySend.reason, proof: retrySend.exactPaneProof }, true);
@@ -1150,12 +1157,14 @@ export async function drainPendingTeamDispatch({
   logsDir = join(cwd, '.omx', 'logs'),
   maxPerTick = 5,
   injector = injectDispatchRequest,
+  onLeaderInput,
 }: {
   cwd?: string;
   stateDir?: string;
   logsDir?: string;
   maxPerTick?: number;
   injector?: typeof injectDispatchRequest;
+  onLeaderInput?: (ownerSessionId: string, paneId: string) => void;
 } = {}) {
   if (safeString(process.env.OMX_TEAM_WORKER)) {
     return { processed: 0, skipped: 0, failed: 0, reason: 'worker_context' };
@@ -1331,7 +1340,7 @@ export async function drainPendingTeamDispatch({
     try {
       for (const claim of claims) {
         try {
-          const result = await injector(claim.request, config, resolve(cwd), stateDir);
+          const result = await injector(claim.request, config, resolve(cwd), stateDir, onLeaderInput);
           const delta = await finalizeClaimedDispatchRequest({
             claim,
             result,

@@ -27,7 +27,7 @@ function liveExactPaneProof(): string {
 fi`;
 }
 
-function buildFakeTmux(tmuxLogPath: string): string {
+function buildFakeTmux(tmuxLogPath: string, failEnter = false): string {
   const bufferPath = `${tmuxLogPath}.buffer`;
   return `#!/usr/bin/env bash
 set -eu
@@ -37,6 +37,7 @@ printf '[%s]' "$@" >> "${tmuxLogPath}"
 printf '\n' >> "${tmuxLogPath}"
 cmd="$1"
 shift || true
+${failEnter ? 'if [[ "$cmd" == "send-keys" && "${@: -1}" == "Enter" ]]; then exit 1; fi' : ''}
 if [[ "$cmd" == "set-buffer" ]]; then
   printf '%s' "\${@: -1}" > "${bufferPath}"
   exit 0
@@ -82,8 +83,9 @@ function runSendPaneInputInChild(params: {
     process.env.OMX_TEST_TMUX_BIN = input.tmuxBin;
     process.env.PATH = ${JSON.stringify('__CHILD_PATH__')};
     const { sendPaneInput } = await import(${JSON.stringify(params.moduleUrl)});
-    const result = await sendPaneInput(input);
-    process.stdout.write(JSON.stringify(result));
+    let successfulSubmissions = 0;
+    const result = await sendPaneInput({ ...input, onSubmit: () => { successfulSubmissions += 1; } });
+    process.stdout.write(JSON.stringify({ ...result, successfulSubmissions }));
   `.replace('__CHILD_PATH__', `${params.fakeBinDir}:${process.env.PATH ?? ''}`);
   return spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     encoding: 'utf-8',
@@ -193,6 +195,25 @@ describe('notify-hook team tmux guard bridge', () => {
       assert.match(lines[6], /\[send-keys\]\[-t\]\[%42\]\[Enter\]/);
       assert.match(lines[7], /\[send-keys\]\[-t\]\[%42\]\[Enter\]/);
       assert.match(lines[8], /\[delete-buffer\]\[-b\]\[omx-pane-input-/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('observes a successful leader queue even if Enter fails afterward', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-team-tmux-guard-queue-failure-'));
+    try {
+      await writeFile(join(cwd, 'tmux'), buildFakeTmux(join(cwd, 'tmux.log'), true), { mode: 0o755 });
+      const result = runSendPaneInputInChild({
+        fakeBinDir: cwd,
+        moduleUrl: new URL('../../../dist/scripts/notify-hook/team-tmux-guard.js', import.meta.url).href,
+        paneTarget: '%42', exactPaneId: '%42', prompt: 'review pending Team input',
+        submitKeyPresses: 2, typePrompt: true, queueFirstSubmit: true,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const output = JSON.parse(result.stdout);
+      assert.equal(output.ok, false, 'observer does not change the old send result');
+      assert.equal(output.successfulSubmissions, 1, 'Tab queued input before the subsequent failure');
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
