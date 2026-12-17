@@ -406,6 +406,13 @@ Windows uses `NUL` instead of `/dev/null`. OMX denies the invocation when the co
 
 Native and notify leader turns classify provenance once and pass an immutable authorization context to activation, continuation, HUD, auto-nudge, pane injection, and Ralph helpers. Notify's compatibility fork keeps Codex owner P separate from an already-existing OMX storage scope F; only the notify resolver may authorize that relation. Trusted child provenance is compared to the Codex owner, never the storage directory: a proven child of the current owner is silently suppressed, while foreign or ambiguous child evidence rejects the turn before workflow reads or writes.
 
+A completed-turn notify callback can repeat the prompt that originally activated a
+workflow. If the selected session's state explicitly closed that exact thread
+and turn, the replay cannot reactivate that workflow or let a stale skill
+projection reseed it. This applies to both explicit skill commands and implicit
+triggers. A fresh prompt can still start another run, and outstanding work can
+still suppress a `session-idle` notification.
+
 Rejected turns perform no activation, continuation, steering, plugin, HUD, pane, timestamp, or neighboring-session mutation. They may append one redacted `prompt_session_provenance_rejected` diagnostic under the already-selected state root; the record contains the reason and producer but no raw session/thread identifiers, prompt text, environment value, or foreign path. `PreToolUse`, `Stop`, SessionStart reconciliation, and authoritative-root selection retain their existing contracts.
 
 ## Stop: session owner provenance

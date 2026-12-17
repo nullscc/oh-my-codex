@@ -169,6 +169,8 @@ export interface RecordSkillActivationInput {
   classification?: KeywordInputClassification;
   allowSecondaryTeam?: boolean;
   allowSecondaryAutopilot?: boolean;
+  /** Done-turn notify only: exact-mode receipts protected against prompt replay. */
+  terminalReplayModes?: ReadonlySet<TrackedWorkflowMode>;
   resolvedPromptTurnContext?: ResolvedPromptTurnContext;
   onProvenanceRejected?: (diagnostic: PromptDiagnosticDescriptor) => void | Promise<void>;
 }
@@ -182,6 +184,7 @@ export interface DeepInterviewModeStatePersistenceInput {
   sessionId?: string;
   threadId?: string;
   turnId?: string;
+  terminalReplayModes?: ReadonlySet<TrackedWorkflowMode>;
 }
 
 export const DEEP_INTERVIEW_STATE_FILE = 'deep-interview-state.json';
@@ -591,6 +594,7 @@ export async function persistDeepInterviewModeState(
   previousSkill: SkillActiveState | null,
   input: DeepInterviewModeStatePersistenceInput,
 ): Promise<void> {
+  if (input.terminalReplayModes?.has('deep-interview')) return;
   const statePath = resolveSeedStateFilePath(
     stateDir,
     'deep-interview',
@@ -3959,18 +3963,20 @@ export async function recordSkillActivation(
     } catch {}
     return failed;
   }
-  const match = resolveContinuationKeywordMatch(
+  const originalMatch = resolveContinuationKeywordMatch(
     input.text,
     previous,
     detectPrimaryKeywordForTeamMode(classification, teamMode.enabled),
     classification,
   );
-  if (!match) return null;
+  const isSealedReplay = (skill: string): boolean => isTrackedWorkflowMode(skill)
+    && input.terminalReplayModes?.has(skill) === true;
+  if (!originalMatch) return null;
 
   const advisoryInvocation = parseRalplanAdvisoryInvocation(input.text);
   if (advisoryInvocation === 'invalid'
     || (advisoryInvocation === 'valid'
-      && (match.skill !== 'ralplan' || classification.matches.some((candidate) => candidate.skill !== 'ralplan')))) {
+      && (originalMatch.skill !== 'ralplan' || classification.matches.some((candidate) => candidate.skill !== 'ralplan')))) {
     return null;
   }
   const hadDeepInterviewLock = previous?.skill === 'deep-interview' && previous?.input_lock?.active === true;
@@ -4011,6 +4017,36 @@ export async function recordSkillActivation(
     return applyProvenanceOwner(state);
   }
 
+  const trackedMatchSkill = isTrackedWorkflowMode(originalMatch.skill) ? originalMatch.skill : null;
+  const isTrackedWorkflowMatch = trackedMatchSkill !== null;
+  const markedQuestionAnswerContinuation = previous?.active === true && previous.skill === originalMatch.skill
+    && (originalMatch.skill === 'autopilot' || originalMatch.skill === 'deep-interview')
+    && classification.reservedInput === 'omx-question-answered';
+  const workflowMatches: TrackedWorkflowMode[] = isTrackedWorkflowMatch && !markedQuestionAnswerContinuation
+    ? classification.explicitMatches
+      .map((entry) => entry.skill)
+      .filter((skill) => teamMode.enabled || skill !== 'team')
+      .filter((skill) => input.allowSecondaryTeam !== false || skill !== 'team' || skill === trackedMatchSkill)
+      .filter((skill) => input.allowSecondaryAutopilot !== false || skill !== 'autopilot'
+        || skill === trackedMatchSkill || isSealedReplay('autopilot'))
+      .filter(isTrackedWorkflowMode)
+    : [];
+  const resolvedWorkflowRequest = isTrackedWorkflowMatch
+    ? resolveRequestedWorkflowSkills(workflowMatches.length > 0 ? workflowMatches : [trackedMatchSkill as TrackedWorkflowMode])
+    : null;
+  // Keep the original planning-vs-execution precedence. Removing closed
+  // candidates before resolving it can promote execution that was deferred.
+  const originalRequestedSkills = resolvedWorkflowRequest?.requestedSkills ?? [];
+  const primaryRequestedSkill = trackedMatchSkill && originalRequestedSkills.includes(trackedMatchSkill)
+    ? trackedMatchSkill
+    : originalRequestedSkills[0];
+  if (primaryRequestedSkill && isSealedReplay(primaryRequestedSkill)) return null;
+  const requestedWorkflowSkills = originalRequestedSkills.filter((skill) => !isSealedReplay(skill));
+  const deferredSkills = (resolvedWorkflowRequest?.deferredSkills ?? []).filter((skill) => !isSealedReplay(skill));
+  const match = isSealedReplay(originalMatch.skill)
+    ? matches.find((entry) => entry.skill === primaryRequestedSkill)
+    : originalMatch;
+  if (!match) return null;
   const sameSkill = previous?.active === true && previous.skill === match.skill;
   const sameKeyword = previous?.keyword?.toLowerCase() === match.keyword.toLowerCase();
   const sameSkillContinuation = sameSkill && shouldReusePreviousSkillForContinuation(input.text, previous, classification);
@@ -4031,8 +4067,8 @@ export async function recordSkillActivation(
     : false;
   if (classification.reservedInput === 'omx-question-answered' && matchedModeTerminal) return null;
   const preserveActivatedAt = sameSkill && !matchedModeTerminal && (sameKeyword || sameSkillContinuation);
-  const previousEntries = listActiveSkills(previous ?? {});
-  const visibleEntries = listPromptVisibleEntries(previous, input.sessionId);
+  const previousEntries = listActiveSkills(previous ?? {}).filter((entry) => !isSealedReplay(entry.skill));
+  const visibleEntries = listPromptVisibleEntries(previous, input.sessionId).filter((entry) => !isSealedReplay(entry.skill));
   const protectedAdvisoryEntries = visibleEntries.filter((entry) => isAdvisoryRalplanEntry(entry, previous));
   const previousWorkflowEntries = visibleEntries.filter((entry) => !isAdvisoryRalplanEntry(entry, previous)).filter((entry) => (
     isTrackedWorkflowMode(entry.skill)
@@ -4044,30 +4080,13 @@ export async function recordSkillActivation(
     )
   ));
 
-  const isTrackedWorkflowMatch = isTrackedWorkflowMode(match.skill);
-  const trackedMatchSkill = isTrackedWorkflowMatch ? match.skill : null;
-  const markedQuestionAnswerContinuation = sameSkill
-    && (match.skill === 'autopilot' || match.skill === 'deep-interview')
-    && classification.reservedInput === 'omx-question-answered';
-  const workflowMatches: TrackedWorkflowMode[] = isTrackedWorkflowMatch && !markedQuestionAnswerContinuation
-    ? classification.explicitMatches
-      .map((entry) => entry.skill)
-      .filter((skill) => teamMode.enabled || skill !== 'team')
-      .filter((skill) => input.allowSecondaryTeam !== false || skill !== 'team' || skill === trackedMatchSkill)
-      .filter((skill) => input.allowSecondaryAutopilot !== false || skill !== 'autopilot' || skill === trackedMatchSkill)
-      .filter(isTrackedWorkflowMode)
-    : [];
-  const resolvedWorkflowRequest = isTrackedWorkflowMatch
-    ? resolveRequestedWorkflowSkills(workflowMatches.length > 0 ? workflowMatches : [trackedMatchSkill as TrackedWorkflowMode])
-    : null;
-  const requestedWorkflowSkills = resolvedWorkflowRequest?.requestedSkills ?? [];
-  const deferredSkills = resolvedWorkflowRequest?.deferredSkills ?? [];
-  const willActivateDeepInterview = match.skill === 'deep-interview'
-    || requestedWorkflowSkills.includes('deep-interview');
+  const willActivateDeepInterview = !isSealedReplay('deep-interview')
+    && (match.skill === 'deep-interview' || requestedWorkflowSkills.includes('deep-interview'));
 
+  const previousInterviewLock = isSealedReplay('deep-interview') ? undefined : previous?.input_lock;
   const deepInterviewInputLock = willActivateDeepInterview
-    ? createDeepInterviewInputLock(nowIso, previous?.input_lock)
-    : releaseDeepInterviewInputLock(previous?.input_lock, nowIso);
+    ? createDeepInterviewInputLock(nowIso, previousInterviewLock)
+    : releaseDeepInterviewInputLock(previousInterviewLock, nowIso);
   const reusableDeepInterviewConfig = sameSkillContinuation && isDeepInterviewRuntimeConfig(previous?.deep_interview_config)
     ? previous.deep_interview_config
     : null;
@@ -4075,7 +4094,8 @@ export async function recordSkillActivation(
     ? reusableDeepInterviewConfig ?? resolveDeepInterviewRuntimeConfig({ cwd: sourceCwd, text: input.text })
     : null;
 
-  if (input.allowSecondaryAutopilot !== false && previous?.active === true && previous.skill === 'autopilot' && isAutopilotSupervisedChildSkill(match.skill)) {
+  if (input.allowSecondaryAutopilot !== false && !isSealedReplay('autopilot')
+    && previous?.active === true && previous.skill === 'autopilot' && isAutopilotSupervisedChildSkill(match.skill)) {
     try {
       // Reconcile first so skill-active phase reflects the Autopilot detail state
       // and any missing gate evidence is returned as a visible advisory.
@@ -4097,7 +4117,7 @@ export async function recordSkillActivation(
         thread_id: input.threadId ?? previous.thread_id,
         turn_id: input.turnId ?? previous.turn_id,
         phase: effectivePhase,
-        active_skills: listActiveSkills(previous).map((entry) => (
+        active_skills: previousEntries.map((entry) => (
           entry.skill === 'autopilot'
             ? {
                 ...entry,
@@ -4136,7 +4156,7 @@ export async function recordSkillActivation(
         session_id: input.sessionId ?? previous.session_id,
         thread_id: input.threadId ?? previous.thread_id,
         turn_id: input.turnId ?? previous.turn_id,
-        active_skills: listActiveSkills(previous),
+        active_skills: previousEntries,
         transition_error: error instanceof Error ? error.message : String(error),
       };
     }

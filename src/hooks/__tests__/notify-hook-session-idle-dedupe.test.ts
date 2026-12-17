@@ -152,6 +152,42 @@ describe('notify-hook session-idle dedupe', () => {
     });
   });
 
+  for (const [mode, input] of [
+    ['ralplan', 'consensus plan for acceptance checks'],
+    ['deep-interview', '[omx question answered] yes'],
+    ['deep-interview', 'thanks'],
+  ]) {
+    it(`notifies idle after a closed ${mode} turn with "${input}" despite the stale skill projection`, async () => {
+      await withIdleFixture(async ({ writePointer, notify, scope, nativeThread, idleCount, turnCount }) => {
+        await writePointer(true);
+        const turnId = 'same-completed-turn';
+        const completed = JSON.stringify({
+          mode, active: false, current_phase: 'complete', session_id: SESSION_ID,
+          thread_id: nativeThread, turn_id: turnId, completed_at: '2026-12-17T00:00:00Z',
+        });
+        const modePath = join(scope, `${mode}-state.json`);
+        await writeFile(modePath, completed);
+        await writeFile(join(scope, 'skill-active-state.json'), JSON.stringify({
+          version: 1, skill: mode, keyword: `$${mode}`, active: true, phase: 'reviewing',
+          session_id: SESSION_ID, thread_id: nativeThread, turn_id: turnId,
+          active_skills: [{ skill: mode, active: true, phase: 'reviewing', session_id: SESSION_ID }],
+        }));
+        const fields = { input_messages: [input], last_assistant_message: 'Review evidence is available.' };
+        notify(turnId, fields);
+        notify(turnId, fields);
+        assert.equal(await readFile(modePath, 'utf8'), completed);
+        assert.equal(await turnCount(), 1);
+        assert.equal(await idleCount(), 1);
+
+        await writeFile(modePath, JSON.stringify({ mode, active: true, current_phase: 'planning',
+          session_id: SESSION_ID, thread_id: nativeThread, turn_id: 'genuine-active-turn' }));
+        notify('genuine-active-turn');
+        assert.equal(await turnCount(), 2);
+        assert.equal(await idleCount(), 1, 'actual active work must still veto idle');
+      });
+    });
+  }
+
   it('keeps the newest ordered turn through C → stale A → stale B without losing turn bookkeeping', async () => {
     await withIdleFixture(async ({ writePointer, notify, stateDir, nativeThread, idleCount, turnCount }) => {
       await writePointer(true);

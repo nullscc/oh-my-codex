@@ -38,6 +38,14 @@ import {
 } from '../hooks/prompt-session-provenance.js';
 import { readTeamModeConfig } from '../config/team-mode.js';
 import {
+  compatibilityRunOutcomeFromTerminalLifecycleOutcome,
+  isTerminalRunOutcome,
+  normalizeRunOutcome,
+  normalizeTerminalLifecycleOutcome,
+  type TerminalRunOutcome,
+} from '../runtime/run-outcome.js';
+import { isTrackedWorkflowMode, TRACKED_WORKFLOW_MODES, type TrackedWorkflowMode } from '../state/workflow-transition.js';
+import {
   recordNotificationDecision,
   startNotificationDecisionTrace,
   type NotificationTraceReason,
@@ -302,67 +310,69 @@ function classifyIdleNotificationPhase(message: unknown): 'idle' | 'progress' | 
 
 
 
-function looksLikeAutopilotTerminalHandoff(text: string): boolean {
-  return /\bAutopilot complete\b/i.test(text)
-    || /\btask_complete\b/i.test(text)
-    || /\bautopilot\b[\s\S]{0,120}\b(?:complete|completed|finished)\b/i.test(text);
-}
+function hasExplicitTerminalModeOutcome(state: Record<string, unknown>): boolean {
+  if (state.active !== false) return false;
 
-function isTerminalModeStateObject(value: unknown, mode: string): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const state = value as Record<string, unknown>;
-  if (safeString(state.mode).trim() !== mode) return false;
-  if (state.active === true) return false;
-  const phase = safeString(state.current_phase || state.currentPhase).trim().toLowerCase().replace(/_/g, '-');
-  if (['complete', 'completed', 'failed', 'cancelled', 'canceled', 'stopped', 'user-stopped'].includes(phase)) return true;
-  const outcome = safeString(state.run_outcome || state.outcome || state.lifecycle_outcome || state.terminal_outcome).trim().toLowerCase();
-  return ['finish', 'finished', 'complete', 'completed', 'failed', 'cancelled', 'canceled'].includes(outcome)
-    || safeString(state.completed_at || state.completedAt).trim() !== '';
-}
-
-function terminalStateMatchesNotifyTurn(state: Record<string, unknown>, payload: Record<string, unknown>): boolean {
-  const payloadTurnId = safeString(payload['turn-id'] || payload.turn_id || '').trim();
-  const stateTurnId = safeString(state.turn_id || state.turnId || '').trim();
-  const payloadThreadId = safeString(payload['thread-id'] || payload.thread_id || '').trim();
-  const stateThreadId = safeString(state.thread_id || state.threadId || '').trim();
-
-  if (payloadTurnId || stateTurnId) {
-    if (!payloadTurnId || !stateTurnId || payloadTurnId !== stateTurnId) return false;
-    return !payloadThreadId || !stateThreadId || payloadThreadId === stateThreadId;
+  const outcomes = new Set<TerminalRunOutcome>();
+  for (const field of ['run_outcome', 'outcome'] as const) {
+    if (state[field] === undefined) continue;
+    const outcome = normalizeRunOutcome(state[field]).outcome;
+    if (!outcome || !isTerminalRunOutcome(outcome)) return false;
+    outcomes.add(outcome);
   }
-
-  return Boolean(payloadThreadId && stateThreadId && payloadThreadId === stateThreadId);
+  for (const field of ['lifecycle_outcome', 'terminal_outcome'] as const) {
+    if (state[field] === undefined) continue;
+    const outcome = normalizeTerminalLifecycleOutcome(state[field]).outcome;
+    if (!outcome) return false;
+    outcomes.add(compatibilityRunOutcomeFromTerminalLifecycleOutcome(outcome));
+  }
+  const phase = safeString(state.current_phase || state.currentPhase).trim().toLowerCase().replace(/_/g, '-');
+  const phaseOutcome = normalizeTerminalLifecycleOutcome(phase).outcome;
+  if (phaseOutcome) outcomes.add(compatibilityRunOutcomeFromTerminalLifecycleOutcome(phaseOutcome));
+  else if (['stopped', 'user-stopped'].includes(phase)) outcomes.add('cancelled');
+  return outcomes.size === 1
+    || (outcomes.size === 0 && Number.isFinite(Date.parse(safeString(state.completed_at || state.completedAt))));
 }
 
-async function hasTerminalAutopilotStateForNotifyTurn(
-  stateDir: string,
-  sessionId: string,
-  payload: Record<string, unknown>,
-): Promise<boolean> {
-  const state = await readScopedJsonIfExists(
-    stateDir,
-    'autopilot-state.json',
-    sessionId || undefined,
-    null,
-    { includeRootFallback: true },
-  );
-  return isTerminalModeStateObject(state, 'autopilot')
-    && terminalStateMatchesNotifyTurn(state as Record<string, unknown>, payload);
-}
+async function readNotifyTerminalReplayModes(
+  input: Pick<NotifySkillActivationInput, 'stateDir' | 'sessionId' | 'threadId' | 'turnId' | 'payload'>,
+  allowedOwners?: readonly string[],
+): Promise<ReadonlySet<TrackedWorkflowMode>> {
+  const terminalModes = new Set<TrackedWorkflowMode>();
+  const { payload, stateDir } = input;
+  if (!isTurnCompletePayload(payload) && !isNotifyFallbackTaskCompletePayload(payload)) return terminalModes;
 
-async function shouldSuppressAutopilotTerminalReplayActivation(
-  stateDir: string,
-  payload: Record<string, unknown>,
-  isAutopilotActivation: boolean,
-  sessionId: string,
-): Promise<boolean> {
-  if (!isTurnCompletePayload(payload) && !isNotifyFallbackTaskCompletePayload(payload)) return false;
-  if (!isAutopilotActivation) return false;
+  const sessionId = normalizeSessionId(input.sessionId);
+  const threadId = safeString(payload['thread-id'] || payload.thread_id || '').trim();
+  const turnId = safeString(payload['turn-id'] || payload.turn_id || '').trim();
+  if (!sessionId || !threadId || !turnId
+    || (input.threadId !== undefined && input.threadId.trim() !== threadId)
+    || (input.turnId !== undefined && input.turnId.trim() !== turnId)) return terminalModes;
+  const owners = allowedOwners ?? [threadId];
 
-  const lastAssistantMessage = safeString(payload['last-assistant-message'] || payload.last_assistant_message || '');
-  if (!looksLikeAutopilotTerminalHandoff(lastAssistantMessage) && !isNotifyFallbackTaskCompletePayload(payload)) return false;
-
-  return hasTerminalAutopilotStateForNotifyTurn(stateDir, sessionId, payload);
+  // Read the selected session only. A compatibility copy in the shared root
+  // does not prove that this session/turn already closed. The selected
+  // directory binds legacy records that omit the duplicate session_id.
+  const states = await Promise.all(TRACKED_WORKFLOW_MODES.map(async (mode) => {
+    try {
+      const state: unknown = JSON.parse(await readFile(join(stateDir, 'sessions', sessionId, `${mode}-state.json`), 'utf8'));
+      if (!state || typeof state !== 'object' || Array.isArray(state)) return null;
+      const detail = state as Record<string, unknown>;
+      if (detail.mode !== mode
+        || (detail.session_id !== undefined && detail.session_id !== sessionId)
+        || safeString(detail.thread_id || detail.threadId).trim() !== threadId
+        || safeString(detail.turn_id || detail.turnId).trim() !== turnId
+        || (detail.owner_codex_session_id !== undefined
+          && !owners.includes(safeString(detail.owner_codex_session_id).trim()))) return null;
+      return hasExplicitTerminalModeOutcome(detail) ? mode : null;
+    } catch {
+      return null;
+    }
+  }));
+  for (const mode of states) {
+    if (mode) terminalModes.add(mode);
+  }
+  return terminalModes;
 }
 
 export interface NotifySkillActivationInput {
@@ -377,6 +387,7 @@ export interface NotifySkillActivationInput {
 }
 
 export interface NotifySkillActivationDependencies {
+  readonly terminalReplayModes?: ReadonlySet<TrackedWorkflowMode>;
   readonly classifyKeywordInput?: (text: string) => KeywordInputClassification;
   readonly recordSkillActivation?: (input: RecordSkillActivationInput) => Promise<SkillActiveState | null>;
 }
@@ -417,7 +428,8 @@ async function logNotifySkillActivationFailure(
 
 /**
  * Records prompt skill activation using one shared input classification for the
- * terminal-replay check and the state writer.
+ * terminal-replay check and the state writer. A completion replay cannot
+ * reseed a closed primary or promote its previously deferred secondary.
  */
 export async function recordNotifySkillActivation(
   input: NotifySkillActivationInput,
@@ -428,13 +440,16 @@ export async function recordNotifySkillActivation(
   const runtimeMatches = teamEnabled
     ? classification.matches
     : classification.matches.filter((match) => match.skill !== 'team');
-  const terminalAutopilotReplay = await shouldSuppressAutopilotTerminalReplayActivation(
-    input.stateDir,
-    input.payload,
-    runtimeMatches.some((match) => match.skill === 'autopilot'),
-    input.sessionId || '',
-  );
-  if (terminalAutopilotReplay && runtimeMatches[0]?.skill === 'autopilot') return null;
+  const terminalReplayModes = dependencies.terminalReplayModes ?? await readNotifyTerminalReplayModes(input);
+  const primaryMatch = runtimeMatches[0]?.skill;
+  // For mixed explicit workflows, the writer first resolves which candidate
+  // really won; the first textual match may have been deferred.
+  const hasCompetingWorkflows = classification.explicitMatches.filter(
+    (match) => isTrackedWorkflowMode(match.skill) && (teamEnabled || match.skill !== 'team'),
+  ).length > 1;
+  if (primaryMatch && isTrackedWorkflowMode(primaryMatch) && terminalReplayModes.has(primaryMatch)
+    && !hasCompetingWorkflows && !classification.removedMatches.length
+    && !runtimeMatches.some((match) => match.skill === 'cancel')) return null;
 
   return (dependencies.recordSkillActivation ?? recordSkillActivation)({
     stateDir: input.stateDir,
@@ -445,7 +460,8 @@ export async function recordNotifySkillActivation(
     turnId: input.turnId,
     nowIso: input.nowIso,
     classification,
-    allowSecondaryAutopilot: !terminalAutopilotReplay,
+    allowSecondaryAutopilot: !terminalReplayModes.has('autopilot'),
+    terminalReplayModes,
   });
 }
 
@@ -995,19 +1011,26 @@ async function main() {
   }
 
   let skillSyncResult: Awaited<ReturnType<typeof syncSkillStateFromTurn>> | null = null;
+  let terminalReplayModes: ReadonlySet<TrackedWorkflowMode> | undefined;
 
   // 4.45. Skill activation tracking: update skill-active-state.json before any nudge logic.
   if (isTeamWorker || canWriteLeaderScopedState) {
+    const activationInput = {
+      stateDir,
+      sourceCwd: cwd,
+      text: latestUserInput,
+      sessionId: getEffectiveSessionId(),
+      threadId: payloadThreadId,
+      turnId: payloadTurnId,
+      payload,
+    };
+    terminalReplayModes = await readNotifyTerminalReplayModes(
+      activationInput,
+      leaderAuthorization?.allowedOwnerCodexSessionIds,
+    );
     if (latestUserInput) {
-      await recordNotifySkillActivationNonFatal({
-        stateDir,
-        sourceCwd: cwd,
-        text: latestUserInput,
-        sessionId: getEffectiveSessionId(),
-        threadId: payloadThreadId,
-        turnId: safeString(payload['turn-id'] || payload.turn_id || ''),
-        payload,
-      }, logsDir, {
+      await recordNotifySkillActivationNonFatal(activationInput, logsDir, {
+        terminalReplayModes,
         recordSkillActivation: async (input) => recordSkillActivation({
           ...input,
           ...(!isTeamWorker && leaderWriteDecision ? {
@@ -1025,6 +1048,7 @@ async function main() {
         payload,
         !isTeamWorker && leaderAuthorization ? leaderAuthorization.targetSessionId : '',
         !isTeamWorker ? leaderAuthorization : null,
+        terminalReplayModes,
       );
     } catch {
       // Non-fatal: lifecycle sync should not block the hook
@@ -1110,6 +1134,7 @@ async function main() {
         payload,
         context: isTeamWorker ? null : leaderWriteDecision!.context,
         syncResult: skillSyncResult,
+        terminalReplayModes,
         onContinuation: markContinuation,
       });
     } catch {
