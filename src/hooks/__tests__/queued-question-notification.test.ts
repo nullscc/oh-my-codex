@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +20,7 @@ async function waitFor(predicate: () => Promise<boolean>): Promise<void> {
   }
 }
 
-it('notifies once for a confirmed queued question in the owning Codex thread only', async () => {
+async function runQueuedQuestionScenario(resumed: boolean): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), 'omx-queued-question-'));
   const requests: string[] = [];
   const server = createServer(async (req, res) => {
@@ -42,11 +42,16 @@ it('notifies once for a confirmed queued question in the owning Codex thread onl
     const date = new Date();
     const stamp = date.toISOString();
     const rolloutDir = join(codexHome, 'sessions', ...stamp.slice(0, 10).split('-'));
+    const previousStamp = new Date(date.getTime() - 4 * 86_400_000).toISOString();
+    const previousDir = join(codexHome, 'sessions', ...previousStamp.slice(0, 10).split('-'));
+    const boundRollout = resumed ? join(previousDir, `rollout-archived-${threadId}.jsonl`) : undefined;
     await mkdir(rolloutDir, { recursive: true });
+    if (resumed) await mkdir(previousDir, { recursive: true });
     await mkdir(join(stateDir, 'sessions', sessionId), { recursive: true });
-    await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-      cwd: home, session_id: sessionId, native_session_id: threadId,
+    const bindThread = (nativeId?: string) => writeFile(join(stateDir, 'session.json'), JSON.stringify({
+      cwd: home, session_id: sessionId, native_session_id: nativeId,
     }));
+    await bindThread(threadId);
     await writeFile(join(codexHome, '.omx-config.json'), JSON.stringify({
       notifications: {
         enabled: true, verbosity: 'agent', custom_webhook_command: {
@@ -73,10 +78,18 @@ it('notifies once for a confirmed queued question in the owning Codex thread onl
       call('call-old', 'Old replay', new Date(date.getTime() - 60_000).toISOString()), receipt('call-old', true),
       call('call-accepted', 'Should we use the new setup?'),
       receipt('call-accepted', true), receipt('call-accepted', true),
-    ]);
+    ], boundRollout);
     await writeRollout('same-cwd-foreign-thread', [
       call('call-foreign-thread', 'Another session question'), receipt('call-foreign-thread', true),
     ]);
+    if (resumed) {
+      const decoyDate = new Date(date.getTime() - 3 * 86_400_000).toISOString();
+      const decoyDir = join(codexHome, 'sessions', ...decoyDate.slice(0, 10).split('-'));
+      await mkdir(decoyDir, { recursive: true });
+      await writeRollout('foreign-thread-with-matching-filename', [
+        call('call-foreign-history', 'Foreign history question'), receipt('call-foreign-history', true),
+      ], join(decoyDir, `rollout-archived-${threadId}.jsonl`));
+    }
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       !/^(?:OMX_|CODEX_|XDG_|TMUX|(?:http|https|all|no)_proxy$)/i.test(key),
     ));
@@ -99,8 +112,12 @@ it('notifies once for a confirmed queued question in the owning Codex thread onl
     await flush();
     await flush();
     assert.deepEqual(requests, ['ask-user-question Should we use the new setup?']);
-    const livePath = join(rolloutDir, 'rollout-live.jsonl');
+    const livePath = boundRollout ?? join(rolloutDir, 'rollout-live.jsonl');
     await writeRollout(threadId, [], livePath);
+    if (resumed) {
+      await utimes(livePath, new Date(previousStamp), new Date(previousStamp));
+      await bindThread();
+    }
     const live = spawn(process.execPath, [watcher, '--cwd', home, '--notify-script', hook, '--poll-ms', '50'], {
       cwd: home, env, stdio: 'ignore',
     });
@@ -112,8 +129,12 @@ it('notifies once for a confirmed queued question in the owning Codex thread onl
     try {
       await waitFor(async () => {
         const state = await readState();
-        return state.pid === live.pid && state.tracked_files >= 3;
+        return state.pid === live.pid && state.tracked_files >= (resumed ? 1 : 3);
       });
+      if (resumed) {
+        await bindThread(threadId);
+        await waitFor(async () => (await readState()).tracked_files === 2);
+      }
       const count = (await readState()).tracked_file_checks;
       await append(call('call-streamed', 'Same thread across reads?', now()));
       await waitFor(async () => (await readState()).tracked_file_checks > count);
@@ -140,4 +161,9 @@ it('notifies once for a confirmed queued question in the owning Codex thread onl
     server.close();
     await rm(home, { recursive: true, force: true });
   }
-});
+}
+
+it('notifies once for a confirmed queued question in the owning Codex thread only',
+  () => runQueuedQuestionScenario(false));
+it('notifies when a resumed thread still writes to an older dated rollout',
+  () => runQueuedQuestionScenario(true));

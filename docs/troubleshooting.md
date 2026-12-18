@@ -22,6 +22,8 @@ For example, with the HUD in `/work`, `OMX_ROOT=/run/project` and `OMX_TEAM_STAT
 
 In this fork, a launcher-owned fallback watcher runs for the life of its OMX launcher. It checks its parent while polling and removes its own PID record when the launcher exits, including after an interrupted exit. The old `OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS` setting no longer applies; per-delivery timeouts and bounded one-shot flushes are unchanged.
 
+A resumed Codex thread still appends to its original dated rollout. Once the native thread ID is bound, the watcher finds and validates that specific rollout even when it is outside the recent discovery directories. It follows new entries without resending old questions.
+
 ## Install success vs real execution success
 
 `omx setup` and `omx doctor` validate OMX's local install surface: prompts, skills, AGENTS scaffolding, config files, hooks, and runtime prerequisites. They do not guarantee that the active Codex profile can authenticate and complete a model request.

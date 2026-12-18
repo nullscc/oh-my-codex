@@ -150,6 +150,8 @@ const trackedFileFilenameLessEventCooldownMs = 1_000;
 // File events are also primary; this catches changes if the OS watcher drops one.
 const trackedFileReconcileIntervalMs = 30_000;
 const rolloutWatcherRetryIntervalMs = 5_000;
+const rolloutBindingCheckIntervalMs = 1_000;
+const maxResumedRolloutBackfillBytes = 1024 * 1024;
 const parentPid = Math.trunc(asNumber(argValue('--parent-pid', String(process.ppid || 0)), process.ppid || 0));
 const startedAt = Date.now();
 const fileWindowMs = runOnce ? 15000 : 30000;
@@ -310,6 +312,10 @@ let lastRolloutDiscoveryAt: string | null = null;
 let lastRolloutDiscoveryAtMs = 0;
 let rolloutDiscoveryPending = true;
 let rolloutDiscoveryPendingAtMs = 0;
+let boundNativeThreadId = '';
+let boundRolloutPath: string | null = null;
+let nextRolloutBindingCheckAtMs = 0;
+let nextBoundRolloutLookupAtMs = 0;
 let includeRecentRolloutEventsOnNextDiscovery = false;
 let lastTrackedFileReconcileAtMs = startedAt;
 let trackedFileCheckCount = 0;
@@ -1724,6 +1730,7 @@ function handleRolloutDirectoryEvent(dir: string, filename: string | Buffer | nu
     dirtyTrackedFiles.add(path);
     return;
   }
+  if (path !== boundRolloutPath && !sessionDirs().includes(dir)) return;
   if (knownRolloutPaths.has(path)) return;
   newRolloutPaths.add(path);
   requestRolloutDiscoveryAfter(rolloutDiscoveryNamedEventCooldownMs);
@@ -1739,6 +1746,7 @@ function recordRolloutDirectoryWatchError(dir: string, error: unknown): void {
 function refreshRolloutDirectoryWatchers(): void {
   const isInitialDiscovery = rolloutDiscoveryScanCount === 0;
   const wantedDirs = new Set(sessionDirs());
+  if (boundRolloutPath) wantedDirs.add(dirname(boundRolloutPath));
   const existingDirs = new Set(Array.from(wantedDirs).filter((dir) => existsSync(dir)));
   for (const [dir, watcher] of rolloutDirectoryWatchers) {
     if (existingDirs.has(dir)) continue;
@@ -1822,10 +1830,81 @@ function parseSessionMeta(line: string): { threadId: string; cwd: string } | nul
   return { threadId, cwd: safeString(payload.cwd) };
 }
 
+async function findBoundRollout(threadId: string): Promise<string | null> {
+  // Codex stores resumed threads in their original dated directory. Search
+  // by exact ID, never by recency alone, and validate the actual file header.
+  const recentDirs = new Set(sessionDirs());
+  const suffix = `-${threadId}.jsonl`;
+  async function inDirectory(dir: string): Promise<string | null> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith('rollout-') || !entry.name.endsWith(suffix)) continue;
+      const path = join(dir, entry.name);
+      const handle = await open(path, 'r').catch(() => null);
+      if (!handle) continue;
+      try {
+        const header = parseSessionMeta(await readFirstLine(handle));
+        if (header?.threadId === threadId && header.cwd === cwd) return path;
+      } catch {
+        // The rollout can change or disappear while it is being discovered.
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    }
+    return null;
+  }
+  for (const dir of recentDirs) {
+    const path = await inDirectory(dir);
+    if (path) return path;
+  }
+  async function dateSubdirs(dir: string, pattern: RegExp): Promise<string[]> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    return entries.filter((entry) => entry.isDirectory() && pattern.test(entry.name))
+      .map((entry) => join(dir, entry.name)).sort().reverse();
+  }
+  for (const year of await dateSubdirs(join(codexHome(), 'sessions'), /^\d{4}$/)) {
+    for (const month of await dateSubdirs(year, /^\d{2}$/)) {
+      for (const day of await dateSubdirs(month, /^\d{2}$/)) {
+        if (recentDirs.has(day)) continue;
+        const path = await inDirectory(day);
+        if (path) return path;
+      }
+    }
+  }
+  return null;
+}
+
+async function refreshBoundRollout(now: number): Promise<void> {
+  if (!runOnce && now < nextRolloutBindingCheckAtMs) return;
+  nextRolloutBindingCheckAtMs = now + rolloutBindingCheckIntervalMs;
+  const session = await readSessionState(cwd).catch(() => null);
+  const owner = normalizeValidSessionId(process.env.OMX_SESSION_ID);
+  const threadId = session && isSessionStateAuthoritativeForCwd(session, cwd)
+    && (!owner || owner === normalizeValidSessionId(session.session_id))
+    ? normalizeValidSessionId(session.native_session_id) : '';
+  if (threadId !== boundNativeThreadId) nextBoundRolloutLookupAtMs = 0;
+  if (now < nextBoundRolloutLookupAtMs) return;
+  nextBoundRolloutLookupAtMs = now + rolloutDiscoveryIntervalMs;
+  if (threadId === boundNativeThreadId && boundRolloutPath
+    && (await stat(boundRolloutPath).catch(() => null))?.isFile()) return;
+  const previous = boundRolloutPath;
+  boundNativeThreadId = threadId;
+  boundRolloutPath = threadId ? await findBoundRollout(threadId) : null;
+  if (previous === boundRolloutPath) return;
+  if (previous && !sessionDirs().includes(dirname(previous))) {
+    fileState.delete(previous);
+    knownRolloutPaths.delete(previous);
+    dirtyTrackedFiles.delete(previous);
+    newRolloutPaths.delete(previous);
+  }
+  requestRolloutDiscoveryAfter(0);
+}
+
 async function discoverRolloutFiles(): Promise<string[]> {
   rolloutDiscoveryScanCount += 1;
   lastRolloutDiscoveryAt = new Date().toISOString();
-  const discovered: string[] = [];
+  const discovered = new Set<string>();
+  if (boundRolloutPath) discovered.add(boundRolloutPath);
   for (const dir of sessionDirs()) {
     if (!existsSync(dir)) continue;
     const names = await readdir(dir).catch(() => [] as string[]);
@@ -1835,11 +1914,10 @@ async function discoverRolloutFiles(): Promise<string[]> {
       const st = await stat(path).catch(() => null);
       if (!st) continue;
       if (st.mtimeMs < startedAt - fileWindowMs) continue;
-      discovered.push(path);
+      discovered.add(path);
     }
   }
-  discovered.sort();
-  return discovered;
+  return [...discovered].sort();
 }
 
 function turnKey(threadId: string, turnId: string): string {
@@ -2041,35 +2119,54 @@ async function ensureTrackedFiles(includeRecentEvents = false): Promise<void> {
     if (fileState.has(path) || knownRolloutPaths.has(path)) continue;
     const handle = await open(path, 'r').catch(() => null);
     if (!handle) continue;
-    const [sessionMeta, fileStat] = await Promise.all([
-      readFirstLine(handle).then(parseSessionMeta).catch(() => null),
-      handle.stat().catch(() => null),
-    ]).finally(() => handle.close().catch(() => {}));
-    if (!sessionMeta) continue;
-    if (!fileStat?.isFile()) continue;
-    knownRolloutPaths.add(path);
-    if (sessionMeta.cwd !== cwd) {
+    try {
+      const sessionMeta = parseSessionMeta(await readFirstLine(handle));
+      const fileStat = await handle.stat();
+      if (!sessionMeta || !fileStat.isFile()) continue;
+      if (sessionMeta.cwd !== cwd || (path === boundRolloutPath && sessionMeta.threadId !== boundNativeThreadId)) {
+        knownRolloutPaths.add(path);
+        newRolloutPaths.delete(path);
+        continue;
+      }
+      const size = fileStat.size || 0;
+      // Later scans may recover rollouts whose filesystem event was dropped.
+      const replayRecentEvents = runOnce
+        || includeRecentEvents
+        || rolloutDiscoveryScanCount > 1
+        || newRolloutPaths.has(path);
+      let offset = replayRecentEvents ? 0 : size;
+      if (path === boundRolloutPath && !sessionDirs().includes(dirname(path))) {
+        // Existing historical rollouts can be large. Recover only a bounded
+        // tail for calls already written after startup, then follow appends.
+        offset = size;
+        if (fileStat.mtimeMs >= startedAt - 3000) {
+          const start = Math.max(0, size - maxResumedRolloutBackfillBytes);
+          if (start === 0) offset = 0;
+          else {
+            const tail = await readFileDelta(handle, start, size);
+            const newline = tail.bytes.indexOf(10);
+            if (newline !== -1) offset = start + newline + 1;
+          }
+        }
+      }
+      fileState.set(path, {
+        threadId: sessionMeta.threadId, fileIdentity: `${fileStat.dev}:${fileStat.ino}`,
+        offset, partial: '', decoder: new StringDecoder('utf8'),
+      });
+      knownRolloutPaths.add(path);
+      if (offset < size) dirtyTrackedFiles.add(path);
       newRolloutPaths.delete(path);
-      continue;
+    } catch {
+      // Retry transient rollout I/O on later discoveries.
+    } finally {
+      await handle.close().catch(() => {});
     }
-    const size = fileStat.size || 0;
-    // Later scans may recover rollouts whose filesystem event was dropped.
-    const replayRecentEvents = runOnce
-      || includeRecentEvents
-      || rolloutDiscoveryScanCount > 1
-      || newRolloutPaths.has(path);
-    const offset = replayRecentEvents ? 0 : size;
-    fileState.set(path, {
-      threadId: sessionMeta.threadId, fileIdentity: `${fileStat.dev}:${fileStat.ino}`,
-      offset, partial: '', decoder: new StringDecoder('utf8'),
-    });
-    if (replayRecentEvents) dirtyTrackedFiles.add(path);
-    newRolloutPaths.delete(path);
   }
 }
 
 async function ensureTrackedFilesWhenDue(): Promise<void> {
   const now = Date.now();
+  await refreshBoundRollout(now);
   if (!runOnce) retryFailedRolloutDirectoryWatchersIfDue(now);
   const reconciliationDue = now - lastRolloutDiscoveryAtMs >= rolloutDiscoveryIntervalMs;
   const eventScanDue = rolloutDiscoveryPending && now >= rolloutDiscoveryPendingAtMs;
