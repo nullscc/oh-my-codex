@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 
 import { existsSync, watch as watchDirectory, type FSWatcher } from 'fs';
-import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'fs/promises';
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile, type FileHandle } from 'fs/promises';
 import { spawn, type ChildProcess } from 'child_process';
 import { dirname, join, resolve } from 'path';
-import { homedir } from 'os';
 import { StringDecoder } from 'string_decoder';
 import { spawnPlatformCommandSync } from '../utils/platform-command.js';
 import { drainPendingTeamDispatch } from './notify-hook/team-dispatch.js';
@@ -33,11 +32,12 @@ import {
   readSubagentSessionSummary,
 } from '../subagents/tracker.js';
 import { listNotifyCanonicalActiveTeams } from './notify-hook/active-team.js';
-import { sameFilePath } from '../utils/paths.js';
+import { codexHome, sameFilePath } from '../utils/paths.js';
 import { getBaseStateDir, validateSessionId } from '../mcp/state-paths.js';
 import { TEAM_NAME_SAFE_PATTERN } from '../team/contracts.js';
 import { shouldContinueRun } from '../runtime/run-loop.js';
 import { deliverNotifyFallback, compactNotifyFallbackDeliveries, NOTIFY_FALLBACK_LEASE_MS } from './notify-fallback-delivery.js';
+import { ASYNC_QUESTION_TOOL, observeQueuedQuestion, QUEUED_QUESTION_NOTIFY_TYPE, type PendingQueuedQuestions } from './notify-hook/queued-question.js';
 import { OMX_RALPH_PANE_OWNER_OPTION } from '../state/mode-state-context.js';
 import { readProcessStartIdentity } from '../state/process-identity.js';
 import {
@@ -192,10 +192,11 @@ const QUIET_ONCE_EVENT_TYPES = new Set(['watcher_start', 'watcher_once_complete'
 
 interface WatcherFileMeta {
   threadId: string;
+  fileIdentity: string;
   offset: number;
-  size: number;
   partial: string;
   decoder: StringDecoder;
+  pendingQuestions?: PendingQueuedQuestions;
 }
 
 interface RalphContinueSteerState {
@@ -1663,8 +1664,7 @@ async function enforceLifecycleGuards(): Promise<boolean> {
 function sessionDirs(): string[] {
   const now = new Date();
   const today = join(
-    homedir(),
-    '.codex',
+    codexHome(),
     'sessions',
     String(now.getUTCFullYear()),
     String(now.getUTCMonth() + 1).padStart(2, '0'),
@@ -1672,8 +1672,7 @@ function sessionDirs(): string[] {
   );
   const yesterdayDate = new Date(now.getTime() - 24 * 60 * 60 * 1000);
   const yesterday = join(
-    homedir(),
-    '.codex',
+    codexHome(),
     'sessions',
     String(yesterdayDate.getUTCFullYear()),
     String(yesterdayDate.getUTCMonth() + 1).padStart(2, '0'),
@@ -1791,10 +1790,22 @@ function closeRolloutDirectoryWatchers(): void {
   rolloutDirectoryWatchers.clear();
 }
 
-async function readFirstLine(path: string): Promise<string> {
-  const content = await readFile(path, 'utf-8');
-  const idx = content.indexOf('\n');
-  return idx >= 0 ? content.slice(0, idx) : content;
+async function readFirstLine(handle: FileHandle): Promise<string> {
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  // The first JSONL record can include instructions; never read a whole
+  // growing rollout merely to check its thread identity.
+  while (offset < 1024 * 1024) {
+    const buffer = Buffer.allocUnsafe(16 * 1024);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+    if (bytesRead === 0) return '';
+    const chunk = buffer.subarray(0, bytesRead);
+    const newline = chunk.indexOf(10);
+    if (newline !== -1) return Buffer.concat([...chunks, chunk.subarray(0, newline)]).toString('utf8');
+    chunks.push(chunk);
+    offset += bytesRead;
+  }
+  return '';
 }
 
 function parseSessionMeta(line: string): { threadId: string; cwd: string } | null {
@@ -1908,8 +1919,13 @@ function parseRolloutEvent(line: string): Record<string, unknown> | null {
     const parsed: unknown = JSON.parse(line);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const event = parsed as Record<string, unknown>;
-    if (event.type !== 'event_msg') return null;
     const payload = event.payload as Record<string, unknown> | null | undefined;
+    if (event.type === 'response_item') {
+      return payload?.type === 'function_call_output'
+        || (payload?.type === 'function_call' && payload.name === ASYNC_QUESTION_TOOL)
+        ? event : null;
+    }
+    if (event.type !== 'event_msg') return null;
     return payload?.type === 'task_started' || payload?.type === 'task_complete' ? event : null;
   } catch {
     return null;
@@ -1922,8 +1938,34 @@ async function processLine(
   filePath: string,
   laterStartedTurn?: string,
 ): Promise<void> {
-  if (parsed?.type !== 'event_msg' || !parsed.payload) return;
+  if (!parsed || !parsed.payload) return;
   const event = parsed.payload as Record<string, unknown>;
+  if (parsed.type === 'response_item') {
+    // We never use free-form messages or other tool calls as question evidence.
+    if (event.type === 'function_call_output' && !meta.pendingQuestions?.size) return;
+    const evtTs = Date.parse(safeString(parsed.timestamp));
+    const queued = observeQueuedQuestion(meta.pendingQuestions ??= new Map(), event,
+      evtTs, startedAt - 3000, Date.now() + 5 * 60 * 1000);
+    if (!queued) return;
+    const session = await readSessionState(cwd).catch(() => null);
+    const sessionId = normalizeValidSessionId(session?.session_id);
+    const owner = normalizeValidSessionId(process.env.OMX_SESSION_ID);
+    if (!sessionId || !session || !isSessionStateAuthoritativeForCwd(session, cwd)
+      || normalizeValidSessionId(session.native_session_id) !== meta.threadId
+      || (owner && owner !== sessionId)) return;
+    const deliveryId = `queued-question:${queued.callId}`;
+    await deliverRolloutNotification(meta, filePath, deliveryId, evtTs, {
+      type: QUEUED_QUESTION_NOTIFY_TYPE,
+      cwd,
+      session_id: sessionId,
+      'thread-id': meta.threadId,
+      'turn-id': deliveryId,
+      question: queued.question,
+      source: 'notify-fallback-watcher',
+    });
+    return;
+  }
+  if (parsed.type !== 'event_msg') return;
   if (event.type !== 'task_complete') return;
   const turnId = safeString(event.turn_id);
   const idleVeto = event.error != null || Boolean(laterStartedTurn && laterStartedTurn !== turnId);
@@ -1940,6 +1982,18 @@ async function processLine(
     safeString(event.last_agent_message),
     idleVeto,
   );
+  await deliverRolloutNotification(meta, filePath, turnId, evtTs, payload);
+}
+
+async function deliverRolloutNotification(
+  meta: WatcherFileMeta,
+  filePath: string,
+  turnId: string,
+  evtTs: number,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  const key = turnKey(meta.threadId, turnId);
+  if (seenTurnKeys.has(key)) return;
   let spawnResult: Awaited<ReturnType<typeof invokeNotifyHook>> | undefined;
   const deliveryPromise = deliverNotifyFallback({
     stateDir,
@@ -1961,7 +2015,7 @@ async function processLine(
   });
   if (result.kind === 'retry_eligible' && !stopping && (onceDeadlineAtMs === undefined || Date.now() + 250 < onceDeadlineAtMs)) {
     await sleep(250);
-    await processLine(meta, parsed, filePath, laterStartedTurn);
+    await deliverRolloutNotification(meta, filePath, turnId, evtTs, payload);
     return;
   }
   seenTurnKeys.add(key);
@@ -1985,11 +2039,14 @@ async function ensureTrackedFiles(includeRecentEvents = false): Promise<void> {
   const files = await discoverRolloutFiles();
   for (const path of files) {
     if (fileState.has(path) || knownRolloutPaths.has(path)) continue;
-    const line = await readFirstLine(path).catch(() => '');
-    const sessionMeta = parseSessionMeta(line);
+    const handle = await open(path, 'r').catch(() => null);
+    if (!handle) continue;
+    const [sessionMeta, fileStat] = await Promise.all([
+      readFirstLine(handle).then(parseSessionMeta).catch(() => null),
+      handle.stat().catch(() => null),
+    ]).finally(() => handle.close().catch(() => {}));
     if (!sessionMeta) continue;
-    const fileStat = await stat(path).catch(() => null);
-    if (!fileStat) continue;
+    if (!fileStat?.isFile()) continue;
     knownRolloutPaths.add(path);
     if (sessionMeta.cwd !== cwd) {
       newRolloutPaths.delete(path);
@@ -2002,7 +2059,10 @@ async function ensureTrackedFiles(includeRecentEvents = false): Promise<void> {
       || rolloutDiscoveryScanCount > 1
       || newRolloutPaths.has(path);
     const offset = replayRecentEvents ? 0 : size;
-    fileState.set(path, { threadId: sessionMeta.threadId, offset, size, partial: '', decoder: new StringDecoder('utf8') });
+    fileState.set(path, {
+      threadId: sessionMeta.threadId, fileIdentity: `${fileStat.dev}:${fileStat.ino}`,
+      offset, partial: '', decoder: new StringDecoder('utf8'),
+    });
     if (replayRecentEvents) dirtyTrackedFiles.add(path);
     newRolloutPaths.delete(path);
   }
@@ -2033,30 +2093,70 @@ function splitBufferedLines(partial: string, delta: string): { lines: string[]; 
 }
 
 async function readFileDelta(
-  path: string,
+  handle: FileHandle,
   offset: number,
   currentSize: number,
 ): Promise<{ bytes: Buffer; nextOffset: number }> {
   const length = currentSize - offset;
   if (length <= 0) return { bytes: Buffer.alloc(0), nextOffset: offset };
+  const buffer = Buffer.allocUnsafe(length);
+  let totalBytesRead = 0;
+  while (totalBytesRead < length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      totalBytesRead,
+      length - totalBytesRead,
+      offset + totalBytesRead,
+    );
+    if (bytesRead === 0) break;
+    totalBytesRead += bytesRead;
+  }
+  return { bytes: buffer.subarray(0, totalBytesRead), nextOffset: offset + totalBytesRead };
+}
+
+async function readTrackedEvents(path: string, meta: WatcherFileMeta): Promise<Array<Record<string, unknown> | null>> {
   const handle = await open(path, 'r');
   try {
-    const buffer = Buffer.allocUnsafe(length);
-    let totalBytesRead = 0;
-    while (totalBytesRead < length) {
-      const { bytesRead } = await handle.read(
-        buffer,
-        totalBytesRead,
-        length - totalBytesRead,
-        offset + totalBytesRead,
-      );
-      if (bytesRead === 0) break;
-      totalBytesRead += bytesRead;
-    }
-    return {
-      bytes: buffer.subarray(0, totalBytesRead),
-      nextOffset: offset + totalBytesRead,
+    const fileStat = await handle.stat();
+    if (!fileStat.isFile()) return [];
+    const identity = `${fileStat.dev}:${fileStat.ino}`;
+    const reset = identity !== meta.fileIdentity || fileStat.size < meta.offset;
+    const headerMatches = async () => {
+      const header = parseSessionMeta(await readFirstLine(handle));
+      return header?.threadId === meta.threadId && header.cwd === cwd;
     };
+    const forget = () => {
+      fileState.delete(path);
+      knownRolloutPaths.delete(path);
+      newRolloutPaths.add(path);
+      requestRolloutDiscoveryAfter(0);
+    };
+    if (reset) {
+      if (!(await headerMatches())) {
+        forget();
+        return [];
+      }
+      meta.fileIdentity = identity;
+      meta.offset = 0;
+      meta.partial = '';
+      meta.decoder = new StringDecoder('utf8');
+      meta.pendingQuestions?.clear();
+    }
+    if (fileStat.size <= meta.offset) return [];
+    const { bytes, nextOffset } = await readFileDelta(handle, meta.offset, fileStat.size);
+    meta.offset = nextOffset;
+    const buffered = splitBufferedLines(meta.partial, meta.decoder.write(bytes));
+    meta.partial = buffered.partial;
+    const events = buffered.lines.filter((line) => line.trim()).map(parseRolloutEvent);
+    // Also protect in-place rewrites that regrow past the old offset.
+    // Check the header from the same open file that supplied the question.
+    const hasQuestionEvidence = events.some((event) => event?.type === 'response_item'
+      && (meta.pendingQuestions?.size || (event.payload as Record<string, unknown>).type === 'function_call'));
+    if (hasQuestionEvidence && !(await headerMatches())) {
+      forget();
+      return [];
+    }
+    return events;
   } finally {
     await handle.close().catch(() => {});
   }
@@ -2074,25 +2174,9 @@ async function pollFiles(): Promise<number> {
     const meta = fileState.get(path);
     if (!meta) continue;
     trackedFileCheckCount += 1;
-    const fileStat = await stat(path).catch(() => null);
-    if (!fileStat) continue;
-    const currentSize = fileStat.size || 0;
-    if (currentSize < meta.offset) {
-      meta.offset = 0;
-      meta.partial = '';
-      meta.decoder = new StringDecoder('utf8');
-    }
-    if (currentSize <= meta.offset) continue;
-    const read = await readFileDelta(path, meta.offset, currentSize).catch(() => null);
-    if (!read || read.bytes.length === 0) continue;
-    const { bytes, nextOffset } = read;
-    meta.offset = nextOffset;
-    const delta = meta.decoder.write(bytes);
-    if (!delta) continue;
-    const buffered = splitBufferedLines(meta.partial, delta);
-    meta.partial = buffered.partial;
-    const lines = buffered.lines.filter((line) => line.trim()).map((line) => ({
-      parsed: parseRolloutEvent(line),
+    const events = await readTrackedEvents(path, meta).catch(() => []);
+    const lines = events.map((parsed) => ({
+      parsed,
       laterStartedTurn: undefined as string | undefined,
     }));
     let laterStartedTurn: string | undefined;

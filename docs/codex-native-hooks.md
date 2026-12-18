@@ -126,7 +126,7 @@ configuration. Re-running it is safe.
 | `deep-interview` skill-state continuation | `Stop` | `stop` | native-partial | Native adapter can block on active `skill-active-state.json` for `deep-interview`, unless active subagents are already the real in-flight owners |
 | auto-nudge continuation | `Stop` | `stop` | native-partial | Native adapter continues turns that end in a permission/stall prompt, can re-fire for later fresh replies, and suppresses auto-nudge while interview / deep-interview state is active; explicit terminal lifecycle metadata should be authoritative when present, legacy `blocked_on_user` remains a suppress-continuation compatibility signal, and `cancelled` stays internal legacy-only for user-facing lifecycle summaries |
 | team worker Stop nudge | `Stop` | `stop` | native-partial | Team worker leader nudges are lifecycle-driven: a resolved allowed native worker Stop may notify the leader through guarded delivery after the non-terminal task guard passes. Deprecated worker stall/progress environment knobs such as `OMX_TEAM_PROGRESS_STALL_MS` and `OMX_TEAM_WORKER_TURN_STALL_MS` are compatibility/test-only surfaces and must not be documented as active team-nudge tuning knobs. |
-| `ask-user-question` | none | runtime-only | runtime-fallback | OMX notifies after a Deep Interview question is displayed and awaiting an answer; there is no distinct Codex native hook |
+| `ask-user-question` | none | runtime-only | runtime-fallback | OMX notifies when a Deep Interview question is displayed or when the fallback watcher observes an accepted queued question for the bound Codex thread. |
 | `PostToolUseFailure` | none | runtime-only | runtime-fallback | Fold into runtime/fallback handling until native support exists |
 | non-Bash tool interception | `PreToolUse` / `PostToolUse` when provided by Codex | native hook | native-partial | OMX stays no-op for unrelated non-Bash tools, but native subagent capacity failures and close-agent cleanup requests are handled when Codex provides those tool events |
 | code simplifier stop follow-up | none | runtime-only | runtime-fallback | Cleanup follow-up stays on runtime/fallback surfaces, not native Stop |
@@ -344,6 +344,8 @@ authority for consensus validation and root/session terminalization, so compound
 Bash commands that add any suffix after the closeout command stay blocked.
 
 There is still no distinct native Codex `ask-user-question` hook today. That means `askuserQuestion` classification remains a runtime/fallback responsibility unless a future native hook surface exposes first-class question-stop metadata.
+
+For Codex's `request_user_input_async` tool, the fallback watcher matches the request and its accepted result by call ID in the session rollout. Only the bound thread can emit the existing `ask-user-question` notification, once per accepted call. This is a notification only: it does not change the queued question or route replies back to it.
 
 ## Combined workflow note
 

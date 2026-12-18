@@ -471,8 +471,9 @@ describe('notify-fallback watcher', () => {
     assert.match(source, /nextOffset: offset \+ totalBytesRead/);
     assert.match(source, /new StringDecoder\('utf8'\)/);
     assert.match(source, /decoder\.write\(bytes\)/);
-    assert.match(source, /const fileStat = await stat\(path\)\.catch\(\(\) => null\);\s*if \(!fileStat\)\s*continue;/);
-    assert.match(source, /if \(currentSize < meta\.offset\) \{\s*meta\.offset = 0;\s*meta\.partial = '';/);
+    assert.match(source, /const fileStat = await handle\.stat\(\);\s*if \(!fileStat\.isFile\(\)\)\s*return \[\];/);
+    assert.match(source, /const reset = identity !== meta\.fileIdentity \|\| fileStat\.size < meta\.offset;/);
+    assert.match(source, /readFileDelta\(handle, meta\.offset, fileStat\.size\)/);
     assert.doesNotMatch(source, /const content = await readFile\(path, 'utf-8'\)[\s\S]*const delta = content\.slice\(meta\.offset\)/);
     assert.doesNotMatch(source, /stat\(path\)\.catch\(\(\) => \(\{ size: 0 \}\)\)/);
   });

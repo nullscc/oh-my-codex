@@ -58,6 +58,7 @@ import {
 } from './notify-hook/session-idle.js';
 import { readSubagentTrackingStateStrict, recordNotifyTurnForSession } from '../subagents/tracker.js';
 import { safeString, asNumber } from './notify-hook/utils.js';
+import { QUEUED_QUESTION_NOTIFY_TYPE } from './notify-hook/queued-question.js';
 import {
   getSessionTokenUsage,
   getQuotaUsage,
@@ -727,6 +728,27 @@ async function main() {
     : leaderWriteDecision?.scope?.targetSessionId || '';
   const getEffectiveSessionId = () => currentOmxSessionId || payloadSessionId;
   if (idleTrace && currentOmxSessionId) idleTrace.sessionId = currentOmxSessionId;
+
+  if (payload.type === QUEUED_QUESTION_NOTIFY_TYPE) {
+    // Recheck ownership in the child: the selected session can change
+    // between the rollout read and delivery. Question events must not
+    // reach completed-turn accounting, hooks, or auto-nudge.
+    const watcherCwd = safeString(process.env.OMX_NOTIFY_HOOK_TRUSTED_MANAGED_CWD).trim();
+    const question = safeString(payload.question).trim();
+    if (isTeamWorker || !canWriteLeaderScopedState || !currentOmxSessionId || !question
+      || notifySource !== 'notify-fallback-watcher' || !watcherCwd || !sameFilePath(watcherCwd, cwd)
+      || !payloadThreadId || payloadThreadId !== leaderWriteDecision?.nativeLeaderId) return;
+    const { notifyLifecycle } = await import('../notifications/index.js');
+    await notifyLifecycle('ask-user-question', {
+      sessionId: currentOmxSessionId,
+      projectPath: cwd,
+      question,
+    }, undefined, { persistScopedReceipts: false, notificationTrace: startNotificationDecisionTrace('ask-user-question', {
+      sessionId: currentOmxSessionId,
+      questionId: payloadTurnId,
+    }) });
+    return;
+  }
 
   // Ensure directories exist
   await mkdir(logsDir, { recursive: true }).catch(() => {});
