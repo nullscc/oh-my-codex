@@ -153,19 +153,14 @@ const rolloutWatcherRetryIntervalMs = 5_000;
 const parentPid = Math.trunc(asNumber(argValue('--parent-pid', String(process.ppid || 0)), process.ppid || 0));
 const startedAt = Date.now();
 const fileWindowMs = runOnce ? 15000 : 30000;
-const defaultMaxLifetimeMs = 6 * 60 * 60 * 1000;
-const requestedMaxLifetimeMs = asNumber(
-  argValue('--max-lifetime-ms', process.env.OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS || String(defaultMaxLifetimeMs)),
-  defaultMaxLifetimeMs,
-);
-const configuredMaxLifetimeMs = Number.isSafeInteger(requestedMaxLifetimeMs) && requestedMaxLifetimeMs > 0
-  ? requestedMaxLifetimeMs
-  : defaultMaxLifetimeMs;
-const maxLifetimeMs = runOnce ? 0 : Math.max(pollMs, configuredMaxLifetimeMs);
-const authorityLifetimeMs = runOnce
-  ? NOTIFY_FALLBACK_LEASE_MS
-  : Math.min(Math.max(pollMs, configuredMaxLifetimeMs), 24 * 60 * 60 * 1000);
-const authorityDeadlineAtMs = startedAt + authorityLifetimeMs;
+// One-shot flushes keep a bounded delivery window; persistent watches are
+// governed by their launcher's lifetime, not by a deadline set at startup.
+const onceDeadlineAtMs = runOnce ? startedAt + NOTIFY_FALLBACK_LEASE_MS : undefined;
+const parentIdentityCheckIntervalMs = 60_000;
+const parentIdentityRetryIntervalMs = 1_000;
+const isDirectParent = parentPid === process.ppid;
+let parentStartIdentity = argValue('--parent-start-identity') || null;
+let nextParentIdentityCheckAtMs = 0;
 
 const runtimeRoot = resolve(process.env.OMX_ROOT || process.env.OMX_STATE_ROOT || cwd);
 const omxDir = join(runtimeRoot, '.omx');
@@ -175,6 +170,7 @@ const watcherStateDir = stateDir;
 const statePath = join(watcherStateDir, 'notify-fallback-state.json');
 const pidFilePath = resolve(argValue('--pid-file', join(watcherStateDir, 'notify-fallback.pid')));
 const launcherManagedPidFile = process.argv.includes('--launcher-managed-pid-file');
+const launcherLineageToken = argValue('--launcher-lineage-token');
 let standalonePidRecord: string | undefined;
 const logPath = join(logsDir, `notify-fallback-${new Date().toISOString().split('T')[0]}.jsonl`);
 const logRotatePath = `${logPath}.1`;
@@ -227,7 +223,6 @@ interface RalphContinueSteerState {
 interface PidFileRecord extends WatcherPidRecord {
   parent_pid?: number;
   cwd?: string;
-  max_lifetime_ms?: number;
   owner_token?: string;
 }
 
@@ -1036,7 +1031,6 @@ function parsePidFileRecord(raw: string): PidFileRecord | null {
       started_at: safeString(parsed.started_at) || undefined,
       launch_lineage_token: safeString(parsed.launch_lineage_token) || undefined,
       process_start_identity: safeString(parsed.process_start_identity) || undefined,
-      max_lifetime_ms: asNumber(parsed.max_lifetime_ms as string | number | undefined, 0) || undefined,
       owner_token: safeString(parsed.owner_token) || undefined,
     };
   } catch {
@@ -1311,7 +1305,6 @@ async function registerPidFile(): Promise<boolean> {
     parent_pid: parentPid,
     cwd,
     started_at: new Date(startedAt).toISOString(),
-    max_lifetime_ms: maxLifetimeMs,
     owner_token: watcherOwnerToken,
     process_start_identity: await readProcessStartIdentity(process.pid),
   };
@@ -1326,9 +1319,24 @@ async function registerPidFile(): Promise<boolean> {
 }
 
 async function removePidFileIfOwned(): Promise<void> {
-  if (!standalonePidRecord) return;
+  if (runOnce) return;
   try {
-    removeWatcherPidFileIfUnchanged(pidFilePath, standalonePidRecord);
+    let bytes = standalonePidRecord;
+    if (!bytes && launcherManagedPidFile && launcherLineageToken) {
+      // When the launcher exits abruptly it cannot remove the record itself.
+      // Match this exact watcher instance and compare-and-delete atomically,
+      // since a successor might already have published its own record.
+      const current = await readFile(pidFilePath, 'utf-8');
+      const record = parsePidFileRecord(current);
+      if (record?.pid === process.pid && record.launch_lineage_token === launcherLineageToken) {
+        const recordedBirth = record.process_start_identity;
+        const observedBirth = recordedBirth ? await readProcessStartIdentity(process.pid) : null;
+        // PID plus the private launch token is proof for this running child.
+        // Reject contradictory birth evidence, not missing birth evidence.
+        if (observedBirth === null || observedBirth === recordedBirth) bytes = current;
+      }
+    }
+    if (bytes) removeWatcherPidFileIfUnchanged(pidFilePath, bytes);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       await eventLog({ type: 'watcher_error', reason: 'pid_file_remove_failed', error: String(error) });
@@ -1336,10 +1344,26 @@ async function removePidFileIfOwned(): Promise<void> {
   }
 }
 
-function parentIsGone(): boolean {
-  if (!Number.isFinite(parentPid) || parentPid <= 0) return false;
-  if (parentPid === process.pid) return false;
-  return !isPidAlive(parentPid);
+function parentLivenessLost(): boolean {
+  if (!Number.isSafeInteger(parentPid) || parentPid <= 0 || parentPid === process.pid) return launcherManagedPidFile;
+  return (isDirectParent && process.ppid !== parentPid) || !isPidAlive(parentPid);
+}
+
+async function parentIsGone(): Promise<boolean> {
+  if (parentLivenessLost()) return true;
+  if (parentPid <= 0 || parentPid === process.pid) return false;
+  const now = Date.now();
+  if (now < nextParentIdentityCheckAtMs) return false;
+  const observed = await readProcessStartIdentity(parentPid);
+  // An unreadable process table is not a different birth. Keep the pinned
+  // identity and retry promptly without ending a still-live watch.
+  nextParentIdentityCheckAtMs = now + (observed === null ? parentIdentityRetryIntervalMs : parentIdentityCheckIntervalMs);
+  if (parentLivenessLost()) return true;
+  if (observed !== null) {
+    if (parentStartIdentity !== null && parentStartIdentity !== observed) return true;
+    parentStartIdentity = observed;
+  }
+  return false;
 }
 
 async function writeState(extra: Record<string, unknown> = {}): Promise<void> {
@@ -1355,7 +1379,6 @@ async function writeState(extra: Record<string, unknown> = {}): Promise<void> {
     effective_poll_ms: adaptivePollState.current_ms,
     idle_max_poll_ms: idleMaxPollMs,
     pid_file: runOnce ? null : pidFilePath,
-    max_lifetime_ms: maxLifetimeMs,
     tracked_files: fileState.size,
     tracked_file_checks: trackedFileCheckCount,
     tracked_file_reconcile_interval_ms: trackedFileReconcileIntervalMs,
@@ -1567,7 +1590,13 @@ async function requestShutdown(reason: string, signal: string | null = null): Pr
 
 async function enforceLifecycleGuards(): Promise<boolean> {
   if (runOnce) return false;
-  if (parentIsGone()) {
+  if (await parentIsGone()) {
+    // A launcher-owned watcher cannot be kept alive by residual mode state.
+    // Unbound standalone control-plane watchers retain their existing deferral.
+    if (launcherManagedPidFile) {
+      await requestShutdown('parent_gone');
+      return true;
+    }
     const activeRalph = await resolveActiveRalphState();
     if (activeRalph.active) {
       const currentPhase = safeString(activeRalph.state?.current_phase);
@@ -1626,10 +1655,6 @@ async function enforceLifecycleGuards(): Promise<boolean> {
 
     lastParentGuard = { reason: '', state_path: '', current_phase: '' };
     await requestShutdown('parent_gone');
-    return true;
-  }
-  if (maxLifetimeMs > 0 && Date.now() - startedAt >= maxLifetimeMs) {
-    await requestShutdown('max_lifetime_exceeded');
     return true;
   }
   return false;
@@ -1827,6 +1852,11 @@ async function buildNotifyPayload(threadId: string, turnId: string, lastMessage:
 }
 
 async function invokeNotifyHook(payload: Record<string, unknown>): Promise<{ spawned: boolean; childPid?: number; status?: number | null; signal?: string | null; error?: unknown; timedOut?: boolean; authorityDeadline?: boolean; terminationUnconfirmed?: boolean }> {
+  if (stopping || (launcherManagedPidFile && (await parentIsGone() || stopping))) {
+    return { spawned: false, error: new Error('launcher_gone_or_stopping') };
+  }
+  // No await between the final stopping check and spawning the hook: shutdown
+  // may already have inspected the child slot while the parent probe awaited.
   return new Promise((resolveInvoke) => {
     let settled = false;
     let spawned = false;
@@ -1847,7 +1877,7 @@ async function invokeNotifyHook(payload: Record<string, unknown>): Promise<{ spa
       if (settled) return;
       settled = true;
       clearTimeout(hookTimeout);
-      clearTimeout(deadlineTimeout);
+      if (deadlineTimeout !== undefined) clearTimeout(deadlineTimeout);
       if (activeNotifyHookChild === child) {
         activeNotifyHookChild = null;
         activeNotifyHookClose = null;
@@ -1864,7 +1894,9 @@ async function invokeNotifyHook(payload: Record<string, unknown>): Promise<{ spa
       finish({ spawned: true, childPid: child.pid, status: closed?.status ?? null, signal: closed?.signal ?? null, timedOut, authorityDeadline: deadlineTimedOut, terminationUnconfirmed: !confirmed || closed === null, error: isDeadline ? new Error('authority_deadline') : new Error('hook_timeout') });
     };
     const hookTimeout = setTimeout(() => { void stopForTimeout(false); }, 10_000);
-    const deadlineTimeout = setTimeout(() => { void stopForTimeout(true); }, Math.max(0, authorityDeadlineAtMs - Date.now()));
+    const deadlineTimeout = onceDeadlineAtMs === undefined
+      ? undefined
+      : setTimeout(() => { void stopForTimeout(true); }, Math.max(0, onceDeadlineAtMs - Date.now()));
     child.once('error', (error) => finish({ spawned, childPid: child.pid, error }));
     child.once('spawn', () => { spawned = true; });
     void close.then(({ status, signal }) => finish({ spawned, childPid: child.pid, status, signal }));
@@ -1916,7 +1948,7 @@ async function processLine(
     eventTimestampMs: evtTs,
     rolloutPath: filePath,
     watcherMode: runOnce ? 'once' : 'persistent',
-    deadlineAtMs: authorityDeadlineAtMs,
+    deadlineAtMs: onceDeadlineAtMs,
     stopping: () => stopping,
     spawnHook: async () => {
       spawnResult = await invokeNotifyHook(payload);
@@ -1927,7 +1959,7 @@ async function processLine(
   const result = await deliveryPromise.finally(() => {
     if (activeDeliveryPromise === deliveryPromise) activeDeliveryPromise = null;
   });
-  if (result.kind === 'retry_eligible' && !stopping && Date.now() + 250 < authorityDeadlineAtMs) {
+  if (result.kind === 'retry_eligible' && !stopping && (onceDeadlineAtMs === undefined || Date.now() + 250 < onceDeadlineAtMs)) {
     await sleep(250);
     await processLine(meta, parsed, filePath, laterStartedTurn);
     return;
@@ -2309,7 +2341,6 @@ async function main(): Promise<void> {
       once: runOnce,
       parent_pid: parentPid,
       pid_file: runOnce ? null : pidFilePath,
-      max_lifetime_ms: maxLifetimeMs,
     });
   }
   process.on('SIGINT', () => shutdown('SIGINT'));

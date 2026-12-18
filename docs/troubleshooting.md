@@ -20,6 +20,8 @@ With no root overrides, the watcher checks `.omx/state/session.json` in its work
 
 For example, with the HUD in `/work`, `OMX_ROOT=/run/project` and `OMX_TEAM_STATE_ROOT=/shared/state`, check `/work/.omx/state` for the authority files, `/run/project/.omx/logs` for logs and `/shared/state/notify-fallback-state.json` for polling activity. Only the team override names the state directory itself.
 
+In this fork, a launcher-owned fallback watcher runs for the life of its OMX launcher. It checks its parent while polling and removes its own PID record when the launcher exits, including after an interrupted exit. The old `OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS` setting no longer applies; per-delivery timeouts and bounded one-shot flushes are unchanged.
+
 ## Install success vs real execution success
 
 `omx setup` and `omx doctor` validate OMX's local install surface: prompts, skills, AGENTS scaffolding, config files, hooks, and runtime prerequisites. They do not guarantee that the active Codex profile can authenticate and complete a model request.

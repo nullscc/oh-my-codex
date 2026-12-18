@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { initTeamState, enqueueDispatchRequest, readDispatchRequest } from '../../team/state.js';
 import { buildWindowsMsysBackgroundHelperBootstrapScript } from '../../cli/index.js';
 import { writeSessionStart } from '../session.js';
+import { readProcessStartIdentity } from '../../state/process-identity.js';
 
 const DEFAULT_AUTO_NUDGE_RESPONSE = 'continue with the current task only if it is already authorized';
 const INHERITED_OMX_ENV_KEYS = [
@@ -4915,44 +4916,43 @@ syncBuiltinESMExports();
     }
   });
 
-  it('exits after the configured max lifetime', async () => {
-    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-max-life-'));
-    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-max-home-'));
+  it('keeps an active watcher and delivers after an obsolete configured lifetime', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-unbounded-'));
+    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-unbounded-home-'));
     const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
-    const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
-    const logPath = join(wd, '.omx', 'logs', `notify-fallback-${new Date().toISOString().split('T')[0]}.jsonl`);
+    const notifyHook = join(wd, 'capture.cjs');
+    const rolloutDir = todaySessionDir(tempHome);
+    const rollout = join(rolloutDir, 'rollout-unbounded.jsonl');
+    const deliveries = join(wd, 'deliveries.log');
+    const watcherState = join(wd, '.omx', 'state', 'notify-fallback-state.json');
     let child: ReturnType<typeof spawn> | undefined;
 
     try {
-      child = spawn(
-        process.execPath,
-        [
-          watcherScript,
-          '--cwd',
-          wd,
-          '--notify-script',
-          notifyHook,
-          '--poll-ms',
-          '50',
-          '--parent-pid',
-          String(process.pid),
-          '--max-lifetime-ms',
-          '200',
-        ],
-        {
-          cwd: wd,
-          stdio: 'ignore',
-          env: buildCleanNotifyEnv({ HOME: tempHome }),
-        }
-      );
+      await mkdir(rolloutDir, { recursive: true });
+      await writeFile(notifyHook, `require('node:fs').appendFileSync(${JSON.stringify(deliveries)}, process.argv[2] + '\\n');`);
+      await writeFile(rollout, '');
+      await appendLine(rollout, { type: 'session_meta', payload: { id: 'thread-unbounded', cwd: wd } });
+      child = spawn(process.execPath, [
+        watcherScript, '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50',
+        '--parent-pid', String(process.pid),
+      ], {
+        cwd: wd,
+        stdio: 'ignore',
+        env: buildCleanNotifyEnv({ HOME: tempHome, OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS: '200' }),
+      });
+      await waitFor(async () => {
+        const state = JSON.parse(await readFile(watcherState, 'utf-8').catch(() => '{}'));
+        return state.tracked_files === 1 && Date.now() - Date.parse(state.started_at) > 300;
+      }, 3000, 20);
 
-      await waitForExit(child, 4000);
-      assert.equal(child.exitCode, 0);
-
-      const logEntries = (await readFile(logPath, 'utf-8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
-      assert.ok(logEntries.some((entry: { type?: string; reason?: string }) => (
-        entry.type === 'watcher_stop' && entry.reason === 'max_lifetime_exceeded'
-      )));
+      await appendLine(rollout, {
+        timestamp: new Date().toISOString(), type: 'event_msg',
+        payload: { type: 'task_complete', turn_id: 'turn-after-old-lifetime' },
+      });
+      await waitFor(async () => (await readLines(deliveries)).length === 1, 3000, 20);
+      const [delivery] = await readJsonLines(deliveries);
+      assert.equal(delivery['turn-id'], 'turn-after-old-lifetime');
+      assert.equal(child.exitCode, null);
     } finally {
       if (child && isPidAlive(child.pid)) {
         child.kill('SIGTERM');
@@ -4962,6 +4962,124 @@ syncBuiltinESMExports();
       await rm(tempHome, { recursive: true, force: true });
     }
   });
+
+  for (const scenario of ['matching', 'replacement', 'missing-birth', 'different-birth'] as const) {
+    it(`handles ${scenario} PID record when an interrupted launcher exits`,
+    { skip: process.platform === 'win32' }, async () => {
+      const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-interrupted-launcher-'));
+      const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-interrupted-home-'));
+      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+      const notifyHook = join(wd, 'capture.cjs');
+      const pidPath = join(wd, '.omx', 'state', 'notify-fallback.pid');
+      const logPath = join(wd, '.omx', 'logs', `notify-fallback-${new Date().toISOString().split('T')[0]}.jsonl`);
+      const marker = join(wd, 'launcher-signal');
+      const lineage = 'interrupted-launcher-test';
+      let child: ReturnType<typeof spawn> | undefined;
+      let launcher: ReturnType<typeof spawn> | undefined;
+
+      try {
+        await writeFile(notifyHook, 'process.exit(0);');
+        launcher = spawn(process.execPath, ['-e', `
+          const fs = require('node:fs');
+          let interrupts = 0;
+          process.on('SIGINT', () => { if (++interrupts === 1) fs.writeFileSync(process.argv[1], 'interrupt'); else process.exit(130); });
+          fs.writeFileSync(process.argv[1], 'ready');
+          setInterval(() => {}, 60_000);
+        `, marker], { stdio: 'ignore' });
+        assert.ok(launcher.pid);
+        await waitFor(async () => (await readFile(marker, 'utf8').catch(() => '')) === 'ready', 3000, 20);
+        const parentIdentity = await readProcessStartIdentity(launcher.pid);
+        assert.ok(parentIdentity);
+        child = spawn(process.execPath, [
+          watcherScript, '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50',
+          '--parent-pid', String(launcher.pid), '--parent-start-identity', parentIdentity,
+          '--pid-file', pidPath, '--launcher-managed-pid-file', '--launcher-lineage-token', lineage,
+        ], { cwd: wd, stdio: 'ignore', env: buildCleanNotifyEnv({ HOME: tempHome }) });
+        assert.ok(child.pid);
+        await waitFor(async () => (await readJsonLines(logPath)).some((entry) => entry.type === 'watcher_start'), 3000, 20);
+        const watcherIdentity = await readProcessStartIdentity(child.pid);
+        assert.ok(watcherIdentity);
+        const record = JSON.stringify({
+          pid: child.pid,
+          process_start_identity: scenario === 'missing-birth' ? null
+            : scenario === 'different-birth' ? `${watcherIdentity}-different` : watcherIdentity,
+          launch_lineage_token: scenario === 'replacement' ? 'replacement-launch' : lineage,
+        });
+        await writeFile(pidPath, record);
+        launcher.kill('SIGINT');
+        await waitFor(async () => (await readFile(marker, 'utf8')) === 'interrupt', 3000, 20);
+        assert.equal(child.exitCode, null, 'first interrupt did not end the launcher');
+        const launcherExit = once(launcher, 'exit');
+        launcher.kill('SIGINT');
+        assert.deepEqual(await launcherExit, [130, null]);
+        await waitForExit(child, 4000);
+        assert.equal(child.exitCode, 0);
+        assert.ok((await readJsonLines(logPath)).some((entry) => entry.type === 'watcher_stop' && entry.reason === 'parent_gone'));
+        if (scenario === 'replacement' || scenario === 'different-birth') {
+          assert.equal(await readFile(pidPath, 'utf-8'), record);
+        }
+        else await assert.rejects(readFile(pidPath), { code: 'ENOENT' });
+      } finally {
+        if (launcher && isPidAlive(launcher.pid)) {
+          launcher.kill('SIGTERM');
+          await waitForExit(launcher, 4000).catch(() => {});
+        }
+        if (child && isPidAlive(child.pid)) {
+          child.kill('SIGTERM');
+          await waitForExit(child, 4000).catch(() => {});
+        }
+        await rm(wd, { recursive: true, force: true });
+        await rm(tempHome, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('retries temporary parent birth probe failures while a launcher remains alive', { skip: process.platform !== 'linux' }, async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-parent-probe-'));
+    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-parent-probe-home-'));
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const notifyHook = join(wd, 'capture.cjs');
+    const preload = join(wd, 'probe.mjs');
+    const probeLog = join(wd, 'probe.log');
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      const parentIdentity = await readProcessStartIdentity(process.pid);
+      assert.ok(parentIdentity);
+      await writeFile(notifyHook, 'process.exit(0);');
+      await writeFile(preload, `
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFile;
+let attempts = 0;
+fs.readFile = (...args) => {
+  if (args[0] === ${JSON.stringify(`/proc/${process.pid}/stat`)}) {
+    const attempt = ++attempts;
+    return fs.appendFile(${JSON.stringify(probeLog)}, String(attempt) + '\\n').then(() => {
+      if (attempt === 1) throw new Error('transient process identity fixture failure');
+      return read(...args);
+    });
+  }
+  return read(...args);
+};
+syncBuiltinESMExports();
+`);
+      child = spawn(process.execPath, [
+        '--import', preload, watcherScript, '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50',
+        '--parent-pid', String(process.pid), '--parent-start-identity', parentIdentity,
+        '--launcher-managed-pid-file', '--launcher-lineage-token', 'launcher-probe-test',
+      ], { cwd: wd, stdio: 'ignore', env: buildCleanNotifyEnv({ HOME: tempHome }) });
+      await waitFor(async () => (await readLines(probeLog)).includes('2'), 5000, 20);
+      assert.equal(child.exitCode, null, 'the matching, live launcher authorizes continued watching');
+    } finally {
+      if (child && isPidAlive(child.pid)) {
+        child.kill('SIGTERM');
+        await waitForExit(child, 4000).catch(() => {});
+      }
+      await rm(wd, { recursive: true, force: true });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the detached helper alive after the hidden bootstrap exits', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-bootstrap-survival-'));
     const readyPath = join(wd, 'helper-ready.json');
@@ -5017,7 +5135,8 @@ describe('notify fallback delivery protocol wiring', () => {
     const source = await readFile(new URL('../../scripts/notify-fallback-watcher.js', import.meta.url), 'utf-8');
     assert.match(source, /deliverNotifyFallback\(/);
     assert.match(source, /fallback_notify_claim/);
-    assert.match(source, /authorityDeadlineAtMs/);
+    assert.match(source, /onceDeadlineAtMs/);
+    assert.doesNotMatch(source, /max_lifetime_exceeded/);
     assert.match(source, /setTimeout\(\(\) => \{ void stopForTimeout\(false\); \}, 10_000\)/);
     assert.match(source, /compactNotifyFallbackDeliveries\(stateDir\)/);
     assert.doesNotMatch(source, /spawnSync\(process\.execPath, \[notifyScript/);

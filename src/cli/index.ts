@@ -9923,6 +9923,7 @@ async function startNotifyFallbackWatcher(
     enableAuthority: options.enableAuthority === true,
     sessionId: options.sessionId,
   });
+  const parentStartIdentity = await readProcessStartIdentity(process.pid);
   return launchOwnedWatcher(binding, "notify fallback watcher", pidPath, [
     watcherScript,
     "--cwd",
@@ -9932,11 +9933,11 @@ async function startNotifyFallbackWatcher(
     "--pid-file",
     pidPath,
     "--launcher-managed-pid-file",
+    "--launcher-lineage-token",
+    binding.launchLineageToken,
     "--parent-pid",
     String(process.pid),
-    ...(process.env.OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS
-      ? ["--max-lifetime-ms", process.env.OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS]
-      : []),
+    ...(parentStartIdentity ? ["--parent-start-identity", parentStartIdentity] : []),
   ], { cwd, env });
 }
 

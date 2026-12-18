@@ -93,7 +93,7 @@ export interface FallbackDeliveryOptions {
   eventTimestampMs: number;
   rolloutPath: string;
   watcherMode: WatcherMode;
-  deadlineAtMs: number;
+  deadlineAtMs?: number;
   now?: () => number;
   stopping?: () => boolean;
   spawnHook: () => Promise<HookSpawnResult>;
@@ -118,7 +118,7 @@ function keyHash(threadId: string, turnId: string): string {
   return createHash('sha256').update(Buffer.from('omx-notify-fallback-delivery-v1\0')).update(part(threadId)).update(part(turnId)).digest('hex');
 }
 function randomToken(): string { return randomBytes(32).toString('hex'); }
-function isDeadlineOpen(now: number, deadline: number, stopping?: () => boolean): boolean { return now < deadline && !stopping?.(); }
+function isDeadlineOpen(now: number, deadline: number | undefined, stopping?: () => boolean): boolean { return !stopping?.() && (deadline === undefined || now < deadline); }
 function identityFor(threadId: string, turnId: string): Identity { return { schema_version: 1, key_hash: keyHash(threadId, turnId), thread_id: threadId, turn_id: turnId }; }
 function errorText(error: unknown): string { return (error instanceof Error ? error.message : String(error || 'unknown')).slice(0, MAX_ERROR_MESSAGE_LENGTH); }
 
